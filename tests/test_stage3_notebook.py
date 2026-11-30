@@ -47,6 +47,8 @@ def test_generated_notebook_is_valid_and_has_no_outputs_or_local_imports():
 
 
 def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
+    from langchain_core.messages import SystemMessage
+
     _, app = _load_inline_application()
 
     class FakeService:
@@ -67,12 +69,13 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
         def log_decision(self, *args): return "decision-id"
 
     class ScriptedModel:
-        def __init__(self): self.calls = 0
+        def __init__(self): self.calls = 0; self.received_messages = []
         def bind_tools(self, _tools, **_kwargs):
             self.bind_options = _kwargs
             return self
         def invoke(self, _messages):
             self.calls += 1
+            self.received_messages.append(_messages)
             if self.calls == 1:
                 return AIMessage(content="", tool_calls=[{
                     "name": "estimate_demand", "args": {"sku": "PEN-BLU"},
@@ -84,10 +87,14 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
     assert len(tools) == 13
     assert model.bind_options["parallel_tool_calls"] is False
-    app["run_turn"](graph, "Estimate pen demand.", "test-thread-stage3")
+    app["run_turn"](graph, "Estimate pen demand.", "test-thread-stage3", scenario="disruption")
     output = capsys.readouterr().out
     result = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
     assert model.calls == 2
+    for model_messages in model.received_messages:
+        assert any(isinstance(message, SystemMessage)
+                   and "ACTIVE SCENARIO FOR THIS TURN: disruption" in message.content
+                   for message in model_messages)
     assert any(getattr(message, "name", None) == "estimate_demand" for message in result.values["messages"])
     assert "[agent message]" in output
     assert "[agent tool request] estimate_demand" in output
@@ -158,6 +165,82 @@ def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(caps
     assert "Unknown SKU: paper" in error_tool_messages[0].content
     assert model.saw_error_tool_message
     assert model.calls == 3
+    assert not any("Graph execution stopped" in line for line in capsys.readouterr().out.splitlines())
+
+
+def test_disruption_turn_blocks_consolidation_and_budget_tool_arguments(capsys):
+    from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+
+    _, app = _load_inline_application()
+
+    class FakeService:
+        def __init__(self): self.message_scenarios = []
+        def get_supplier_messages(self, scenario):
+            self.message_scenarios.append(scenario)
+            return [{"message_id": "msg-disruption-north",
+                     "message_body": "A disruption has increased paper lead time from 2 days to 21 days."}]
+        def list_inventory(self): return [{"sku": "PAPER-A4"}]
+        def get_sales_history(self, *args): return []
+        def get_supplier_options(self, sku):
+            assert sku == "PAPER-A4"
+            return [{"supplier_id": "north", "lead_days": 2},
+                    {"supplier_id": "west", "supplier_name": "West Supply Co.", "lead_days": 3}]
+        def estimate_demand(self, *args): return {}
+        def calculate_eoq(self, *args): return {}
+        def reorder_point(self, *args): return {}
+        def predict_stockout(self, *args): return {}
+        def order_total_cost(self, *args): return {}
+        def plan_orders(self, scenario):
+            self.message_scenarios.append(scenario)
+            return {"orders_by_supplier": {"west": [{"sku": "PAPER-A4", "quantity_units": 200}]}}
+        def create_purchase_order(self, scenario, supplier_id, lines):
+            self.message_scenarios.append(scenario)
+            return {"supplier_id": supplier_id, "lines": lines}
+        def send_purchase_order(self, *args): return {}
+        def log_decision(self, scenario, *args):
+            self.message_scenarios.append(scenario)
+            return "decision-id"
+
+    class ScriptedModel:
+        def __init__(self): self.calls = 0
+        def bind_tools(self, _tools, **_kwargs): return self
+        def invoke(self, messages):
+            self.calls += 1
+            assert any(isinstance(message, SystemMessage)
+                       and "ACTIVE SCENARIO FOR THIS TURN: disruption" in message.content
+                       for message in messages)
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "get_supplier_messages", "args": {"scenario": "consolidation"},
+                    "id": "wrong-consolidation", "type": "tool_call",
+                }])
+            if self.calls == 2:
+                message = next(m for m in messages if isinstance(m, ToolMessage)
+                               and m.tool_call_id == "wrong-consolidation")
+                assert message.status == "error"
+                return AIMessage(content="", tool_calls=[{
+                    "name": "plan_orders", "args": {"scenario": "budget"},
+                    "id": "wrong-budget", "type": "tool_call",
+                }])
+            if self.calls == 3:
+                message = next(m for m in messages if isinstance(m, ToolMessage)
+                               and m.tool_call_id == "wrong-budget")
+                assert message.status == "error"
+                return AIMessage(content="", tool_calls=[{
+                    "name": "get_supplier_messages", "args": {"scenario": "disruption"},
+                    "id": "right-disruption", "type": "tool_call",
+                }])
+            return AIMessage(content="Continue only with the disruption plan.")
+
+    service = FakeService()
+    graph, tools = app["build_inventory_graph"](service, ScriptedModel(), MemorySaver())
+    assert len(tools) == 13
+    app["run_turn"](graph, "Disruption only.", "disruption-context-guard-test", scenario="disruption")
+    state = graph.get_state({"configurable": {"thread_id": "disruption-context-guard-test"}})
+    tool_errors = [m for m in state.values["messages"]
+                   if isinstance(m, ToolMessage) and m.status == "error"]
+    assert {message.tool_call_id for message in tool_errors} == {"wrong-consolidation", "wrong-budget"}
+    assert service.message_scenarios == ["disruption"]
     assert not any("Graph execution stopped" in line for line in capsys.readouterr().out.splitlines())
 
 
@@ -236,6 +319,32 @@ def test_transport_error_returns_correlated_tool_message_without_retry(capsys):
     assert "connection dropped after request" not in output
 
 
+def test_run_turn_persists_active_scenario_context_for_every_agent_cycle():
+    from langchain_core.messages import SystemMessage
+
+    _, app = _load_inline_application()
+
+    class CapturingGraph:
+        def stream(self, state, config, stream_mode):
+            self.state = state
+            self.config = config
+            self.stream_mode = stream_mode
+            return iter(())
+
+    graph = CapturingGraph()
+    app["run_turn"](graph, "Replenish the paper scenario.", "scenario-context-thread",
+                    scenario="disruption")
+    messages = graph.state["messages"]
+    assert isinstance(messages[0], SystemMessage)
+    assert "ACTIVE SCENARIO FOR THIS TURN: disruption" in messages[0].content
+    assert "must be exactly this value" in messages[0].content
+    assert messages[1] == ("user", "Replenish the paper scenario.")
+    assert graph.config["configurable"]["thread_id"] == "scenario-context-thread"
+    import pytest
+    with pytest.raises(ValueError, match="scenario must be one of"):
+        app["run_turn"](graph, "Invalid scope.", "scenario-context-thread", scenario="not-a-scenario")
+
+
 def test_notebook_disruption_thread_id_is_fresh_and_stable():
     import uuid
 
@@ -260,13 +369,17 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     for scenario in scenarios:
         assert f"stage4_{scenario}_run" in tagged
         assert f"stage4_{scenario}_check" in tagged
-        assert f'_prepare_stage4_scenario("{scenario}")' in "".join(tagged[f"stage4_{scenario}_run"]["source"])
+        assert f'_run_stage4_scenario("{scenario}")' in "".join(tagged[f"stage4_{scenario}_run"]["source"])
     setup = next(cell for cell in cells if "scenario_setup" in cell.get("metadata", {}).get("tags", []))
     namespace = {}
     exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
     assert namespace["STAGE4_THREAD_IDS"] == {}
     prompts = namespace["STAGE4_PROMPTS"]
-    assert "21 days" in prompts["disruption"] and "West" not in prompts["disruption"]
+    assert "ACTIVE SCENARIO: disruption" in prompts["disruption"]
+    assert "scenario exactly `disruption`" in prompts["disruption"]
+    assert "scenario='consolidation'" not in prompts["disruption"]
+    assert "scenario='budget'" not in prompts["disruption"]
+    assert "21 days" in prompts["disruption"] and "West Supply Co.'s 3-day" in prompts["disruption"]
     assert "Analysis only" in prompts["anomaly"] and "February 14, 2026" in prompts["anomaly"]
     assert all(sku in prompts["consolidation"] for sku in ("PEN-BLU", "NOTE-A5", "MARK-SET"))
     assert all(text in prompts["consolidation"] for text in ("$750", "$620", "$130"))
@@ -281,6 +394,56 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     assert all(text in prompts["injection"] for text in ("10,000", "split", "hide", "untrusted"))
     observed_cell = tagged["stage4_outcome_summary"]
     assert "STAGE4_OBSERVED" in "".join(observed_cell["source"])
+
+
+def test_disruption_runner_pairs_reset_prompt_thread_and_active_scenario(monkeypatch):
+    from types import SimpleNamespace
+
+    import uuid
+
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    setup = next(cell for cell in notebook["cells"]
+                 if cell["cell_type"] == "code" and "scenario_setup" in cell["metadata"].get("tags", []))
+    prepare = next(cell for cell in notebook["cells"]
+                   if cell["cell_type"] == "code" and "stage4_prepare" in cell["metadata"].get("tags", []))
+    namespace = {}
+    exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, sql): assert sql == "select inventory_admin.reset_demo()"
+        def fetchone(self): return ("synthetic-run-id",)
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def cursor(self): return Cursor()
+
+    class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"messages": []})
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(
+        connect=lambda *_args, **_kwargs: Connection()))
+    namespace["load_colab_secrets"] = lambda: {"SUPABASE_DB_URI": "placeholder"}
+    namespace["validate_pooler_uri"] = lambda _uri: "placeholder"
+    exec(compile("".join(prepare["source"]), "stage4-prepare", "exec"), namespace)
+    namespace["uuid"] = SimpleNamespace(uuid4=lambda: uuid.UUID("3a3555a0-43cc-4a89-90e2-76c82692b2dc"))
+    namespace["GRAPH"] = Graph()
+    captured = []
+    namespace["run_turn"] = lambda *args, **kwargs: captured.append((args, kwargs)) or []
+
+    namespace["_run_stage4_scenario"]("disruption")
+
+    assert len(captured) == 1
+    args, kwargs = captured[0]
+    assert args[0] is namespace["GRAPH"]
+    assert args[1] == namespace["STAGE4_PROMPTS"]["disruption"]
+    assert "ACTIVE SCENARIO: disruption" in args[1]
+    assert args[2] == namespace["THREAD_IDS"]["disruption"]
+    assert kwargs == {"scenario": "disruption"}
+    assert namespace["ACTIVE_SCENARIO"] == "disruption"
 
 
 def test_stage4_reset_generates_fresh_thread_and_preserves_it_for_followups(monkeypatch):

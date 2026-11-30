@@ -19,8 +19,8 @@ from psycopg_pool import ConnectionPool
 from supabase import ClientOptions, create_client
 
 from .domain import InventoryError
-from .service import InventoryService
-from .tools import build_model_tools
+from .service import SCENARIOS, InventoryService
+from .tools import build_model_tools, scenario_context
 
 MAX_STEPS = 30
 EXPECTED_CHECKPOINT_VERSIONS = list(range(10))
@@ -368,15 +368,29 @@ def build_inventory_graph(service: InventoryService, model: Any, checkpointer: A
     return graph, model_tools
 
 
-def run_turn(graph: Any, prompt: str, thread_id: str) -> list[dict[str, Any]]:
+def run_turn(
+    graph: Any, prompt: str, thread_id: str, *, scenario: str | None = None
+) -> list[dict[str, Any]]:
     """Run a turn on an explicit persistent thread ID with a 30-step cap."""
     if not thread_id or not thread_id.strip():
         raise ValueError("Supply an explicit unique thread_id.")
+    if scenario is not None and scenario not in SCENARIOS:
+        raise ValueError(f"scenario must be one of: {', '.join(sorted(SCENARIOS))}")
     updates: list[dict[str, Any]] = []
     config = {"configurable": {"thread_id": thread_id}, "recursion_limit": MAX_STEPS}
+    messages: list[Any] = []
+    if scenario is not None:
+        messages.append(SystemMessage(content=(
+            f"ACTIVE SCENARIO FOR THIS TURN: {scenario}. Keep this exact scenario context "
+            "throughout every model/tool cycle. Any scenario argument to get_supplier_messages, "
+            "plan_orders, create_purchase_order, or log_decision must be exactly this value; "
+            "do not inspect or act on another scenario."
+        )))
+    messages.append(("user", prompt))
     try:
-        for update in graph.stream({"messages": [("user", prompt)]}, config, stream_mode="updates"):
-            updates.append(update)
+        with scenario_context(scenario):
+            for update in graph.stream({"messages": messages}, config, stream_mode="updates"):
+                updates.append(update)
     except Exception as exc:
         details = _safe_api_error_details(exc)
         requested, received, phase = _execution_progress(updates)

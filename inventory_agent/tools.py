@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
+from contextlib import contextmanager
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
+from .domain import InventoryError
 from .service import InventoryService
 
 Scenario = Literal["disruption", "anomaly", "consolidation", "budget", "injection"]
+_ACTIVE_SCENARIO: ContextVar[str | None] = ContextVar("inventory_active_scenario", default=None)
+
+
+@contextmanager
+def scenario_context(scenario: str | None):
+    """Scope scenario-bearing tool calls to the current graph turn."""
+    if scenario is None:
+        yield
+        return
+    token: Token[str | None] = _ACTIVE_SCENARIO.set(scenario)
+    try:
+        yield
+    finally:
+        _ACTIVE_SCENARIO.reset(token)
 
 
 class StrictInput(BaseModel):
@@ -110,6 +127,14 @@ def build_model_tools(service: InventoryService) -> list[StructuredTool]:
     for name, description, schema, handler in specs:
         def make_invoke(input_schema: type[BaseModel], operation: Any) -> Any:
             def invoke(**kwargs: Any) -> Any:
+                requested_scenario = kwargs.get("scenario")
+                active_scenario = _ACTIVE_SCENARIO.get()
+                if (active_scenario is not None and requested_scenario is not None
+                        and requested_scenario != active_scenario):
+                    raise InventoryError(
+                        f"scenario argument {requested_scenario!r} does not match "
+                        f"the active scenario {active_scenario!r}"
+                    )
                 return operation(input_schema(**kwargs))
             return invoke
 
