@@ -86,8 +86,14 @@ def test_disruption_plan_switches_from_delayed_north_to_west():
                                             {"minimum_units": 500, "unit_price": "4.80"}]),
         make_option("west", "PAPER-A4", "5.60", lead=3, pack=10, moq=30, minimum="100"),
     ]}
-    messages = {"disruption": [{"message_id": "msg-disruption-north", "supplier_id": "north",
-                                  "message_body": "A disruption has increased paper lead time from 2 days to 21 days."}]}
+    # Exact row shape returned by inventory_api.read_supplier_messages:
+    # supplier_name is present, supplier_id is not.
+    messages = {"disruption": [{
+        "message_id": "msg-disruption-north",
+        "supplier_name": "North Paper Co.",
+        "received_on": "2026-03-01",
+        "message_body": "A disruption has increased paper lead time from 2 days to 21 days.",
+    }]}
     client = FakeSupabase(inventory, options, messages,
                           {"run_id": "00000000-0000-0000-0000-000000000001",
                            "simulated_date": "2026-03-01", "deadline": "2026-03-15",
@@ -95,10 +101,14 @@ def test_disruption_plan_switches_from_delayed_north_to_west():
                           {"PAPER-A4": rows_for_daily("PAPER-A4", 20)})
     plan = InventoryService(client).plan_orders("disruption")
     assert plan["orders_by_supplier"]["west"][0]["sku"] == "PAPER-A4"
+    assert plan["evidence"][0]["supplier_id"] == "west"
     assert plan["evidence"][0]["lead_days"] == 3
     north_lead, source = InventoryService._lead_days(options["PAPER-A4"][0], messages["disruption"], "disruption")
     assert north_lead == 21
     assert "2-to-21-day" in source
+    west_lead, west_source = InventoryService._lead_days(options["PAPER-A4"][1], messages["disruption"], "disruption")
+    assert west_lead == 3
+    assert west_source == "supplier master data"
     assert plan["delivery_gaps"] == []
 
 

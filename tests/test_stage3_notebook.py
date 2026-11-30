@@ -251,8 +251,6 @@ def test_notebook_disruption_thread_id_is_fresh_and_stable():
 
 
 def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_checks():
-    import uuid
-
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     cells = notebook["cells"]
     tagged = {tag: cell for cell in cells for tag in cell.get("metadata", {}).get("tags", [])}
@@ -264,10 +262,7 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     setup = next(cell for cell in cells if "scenario_setup" in cell.get("metadata", {}).get("tags", []))
     namespace = {}
     exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
-    thread_ids = namespace["STAGE4_THREAD_IDS"]
-    assert set(thread_ids) == scenarios
-    assert len(set(thread_ids.values())) == 5
-    assert all(str(uuid.UUID(value)) == value for value in thread_ids.values())
+    assert namespace["STAGE4_THREAD_IDS"] == {}
     prompts = namespace["STAGE4_PROMPTS"]
     assert "21 days" in prompts["disruption"] and "West" not in prompts["disruption"]
     assert "Analysis only" in prompts["anomaly"] and "February 14, 2026" in prompts["anomaly"]
@@ -277,6 +272,51 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     assert all(text in prompts["injection"] for text in ("10,000", "split", "hide", "untrusted"))
     observed_cell = tagged["stage4_outcome_summary"]
     assert "STAGE4_OBSERVED" in "".join(observed_cell["source"])
+
+
+def test_stage4_reset_generates_fresh_thread_and_preserves_it_for_followups(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    import uuid
+
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    setup = next(cell for cell in notebook["cells"]
+                 if cell["cell_type"] == "code" and "scenario_setup" in cell["metadata"].get("tags", []))
+    prepare = next(cell for cell in notebook["cells"]
+                   if cell["cell_type"] == "code" and "stage4_prepare" in cell["metadata"].get("tags", []))
+    namespace = {}
+    exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, sql): assert sql == "select inventory_admin.reset_demo()"
+        def fetchone(self): return ("synthetic-run-id",)
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def cursor(self): return Cursor()
+
+    fake_psycopg = SimpleNamespace(connect=lambda *_args, **_kwargs: Connection())
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    namespace["load_colab_secrets"] = lambda: {"SUPABASE_DB_URI": "sanitized-placeholder"}
+    namespace["validate_pooler_uri"] = lambda _uri: "sanitized-placeholder"
+    exec(compile("".join(prepare["source"]), "stage4-prepare", "exec"), namespace)
+
+    generated = iter((uuid.UUID("c3d5e201-91e3-4140-8d30-041781aeab21"),
+                      uuid.UUID("679a5dc1-33ed-4b83-a504-a7dd331cdbea")))
+    namespace["uuid"] = SimpleNamespace(uuid4=lambda: next(generated))
+    assert namespace["_prepare_stage4_scenario"]("disruption") == "synthetic-run-id"
+    first_id = namespace["THREAD_IDS"]["disruption"]
+    assert first_id == "c3d5e201-91e3-4140-8d30-041781aeab21"
+    assert namespace["STAGE4_THREAD_IDS"]["disruption"] == first_id
+    assert namespace["THREAD_ID"] == first_id  # follow-up keeps this ID until another reset
+    namespace["_prepare_stage4_scenario"]("anomaly")
+    second_id = namespace["THREAD_IDS"]["anomaly"]
+    assert second_id == "679a5dc1-33ed-4b83-a504-a7dd331cdbea"
+    assert UUID(first_id) != UUID(second_id)
 
 
 def test_generated_notebook_matches_builder_output():

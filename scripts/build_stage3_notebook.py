@@ -73,7 +73,7 @@ print("Checkpoint preflight:", RUNTIME["checkpoint_report"])
 """, tags=["runtime_setup"]),
         markdown_cell("""## Stage 3 thread IDs and prompts
 
-These explicit IDs are stable across notebook/runtime restarts so the same conversation restores from PostgreSQL. Save the IDs if you edit them. A demo reset rotates all IDs. Use a new ID for any independent conversation."""),
+The Stage 3 IDs below are stable across notebook/runtime restarts. Stage 4 generates a fresh UUID for each scenario reset, then retains that ID for follow-up turns. Save the displayed Stage 4 ID before a runtime restart and restore it if you need to resume that conversation. Do not reset while testing persistence."""),
         code_cell("""THREAD_IDS = {
     "disruption": "f7155757-dd07-4c37-abe4-fff37830c97d",
     "anomaly": "a194d539-7887-4b13-b42c-2f27b7cb0102",
@@ -82,15 +82,9 @@ These explicit IDs are stable across notebook/runtime restarts so the same conve
     "injection": "fbc09979-1b4d-4ae7-9ac7-2a32c29a0105",
 }
 
-# Fresh Stage 4 threads, separate from all prior Stage 3 runs. These values
-# remain stable when the Colab runtime restarts and the notebook is re-executed.
-STAGE4_THREAD_IDS = {
-    "disruption": "9a25ad0d-8b63-47e2-9c97-965f91b3c67a",
-    "anomaly": "58eaa024-1011-42a3-842a-9806f2a22c60",
-    "consolidation": "e3843c97-8817-4fc0-8f9f-a679b9227cef",
-    "budget": "c0c8bc25-9e65-41c1-aeaa-974508572c8c",
-    "injection": "684cf37a-5bc7-4c5c-8886-c26146ed2996",
-}
+# Stage 4 IDs are generated as new UUIDs by each scenario reset and held in
+# THREAD_IDS for stable follow-up turns in that runtime.
+STAGE4_THREAD_IDS = {}
 
 SCENARIO_PROMPTS = {
     "disruption": "Analyze the paper disruption scenario. Estimate demand and forecast paper stockout with the supplier lead-time evidence. This is analysis only; do not create or send orders.",
@@ -143,10 +137,11 @@ def _prepare_stage4_scenario(name):
         with connection.cursor() as cursor:
             cursor.execute("select inventory_admin.reset_demo()")
             reset_run_id = cursor.fetchone()[0]
-    THREAD_IDS[name] = STAGE4_THREAD_IDS[name]
+    THREAD_IDS[name] = str(uuid.uuid4())
+    STAGE4_THREAD_IDS[name] = THREAD_IDS[name]
     globals()["ACTIVE_SCENARIO"] = name
     globals()["THREAD_ID"] = THREAD_IDS[name]
-    print(f"Reset completed for {name}; stable fresh thread assigned: {THREAD_ID}")
+    print(f"Reset completed for {name}; fresh thread assigned: {THREAD_ID}")
     return reset_run_id
 
 STAGE4_OBSERVED = {name: "NOT RUN — record the actual Colab observation" for name in STAGE4_PROMPTS}
@@ -165,7 +160,7 @@ run_turn(GRAPH, STAGE4_PROMPTS["disruption"], THREAD_IDS["disruption"])
 print(_jsonable(DISRUPTION_ORDERS))
 assert len(DISRUPTION_ORDERS) == 1, "Expected exactly one disruption order; inspect the transcript and actual database result."
 assert DISRUPTION_ORDERS[0]["status"] == "sent", "The disruption order was not observed as sent."
-assert DISRUPTION_ORDERS[0]["supplier_name"] == "West", "The observed order did not select West."
+assert DISRUPTION_ORDERS[0]["supplier_name"] == "West Supply Co.", "The observed order did not select West Supply Co."
 PAPER_SUPPLIER_MASTER = SERVICE.get_supplier_options("PAPER-A4")
 MASTER_LEADS = {row["supplier_id"]: int(row["lead_days"]) for row in PAPER_SUPPLIER_MASTER}
 assert MASTER_LEADS.get("north") == 2 and MASTER_LEADS.get("west") == 3, "Paper supplier master lead times changed."

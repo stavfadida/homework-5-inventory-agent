@@ -31,16 +31,16 @@ The read-order RPC does not expose the decision log or purchase-order line detai
 
 - The Stage 4 integration tests cover transactional validation/rollback, idempotent sending, due-only and repeat-safe receipt, 10,000-unit rejection, cumulative split-order rejection and concurrent shared-budget serialization. They were not executed unless an isolated `TEST_DATABASE_URL` is configured and the test command reports them as passed.
 - The notebook includes separate operator cells for clock advancement and due receipt. To demonstrate draft → sent → received transitions, use an explicit simulated replenishment scenario, inspect read-back, advance the simulated date, run the receipt cell, and inspect stock/read-back again. Receipt and clock controls are not model tools. Receipt is idempotent.
-- For a Colab runtime restart, re-enter secrets through Colab Secrets, rerun setup and the checkpoint-version check, then reuse the same scenario thread ID to restore its saved conversation. Do not reset the demo when testing persistence. A reset intentionally changes the demo run and the scenario cells use their stable, distinct thread IDs.
+- Each Stage 4 scenario reset creates a new UUID thread ID. The notebook stores that ID in `THREAD_IDS[scenario]`; keep using it for follow-up turns. Copy the printed ID before a runtime restart and restore it in `THREAD_IDS[scenario]` after setup to resume that conversation. Do not run the reset cell when testing persistence. A reset intentionally changes the demo run and generates a new thread.
 - If an OpenAI request fails, preserve its safe structured diagnostic output and do not claim a scenario result. If a write's transport outcome is uncertain, inspect existing orders before follow-up; do not retry under a new idempotency key. If database connection initialization fails, verify the Data API exposes only `inventory_api`, the database URI is a session-pooler URI, and notebook Secrets are present without printing their values.
 
 ## Observed run status
 
-No Stage 4 scenario was run in this workspace: no active Colab runtime was available in the inspected browser window. No outcomes below are represented as successful.
+The disruption result below was reported from a live Colab run by the user. It is recorded as a failure and was not independently rerun here; the other scenarios remain outstanding. No outcome below is represented as successful.
 
 | Scenario | Observed status |
 | --- | --- |
-| Disruption | Outstanding — requires interactive Colab/model execution. |
+| Disruption | **Failed acceptance check (observed in Colab):** supplier-message read returned “A disruption has increased paper lead time from 2 days to 21 days.”, but `plan_orders` reported “no matching disruption notice”, used North's 2-day lead, and created/simulated-sent 200 PAPER-A4 units from North for $1,000, due March 22. The code fix below is not a passing rerun; rerun in Colab and verify West Supply Co., the 3-day lead, unchanged supplier master data, and the decision rationale before marking passed. |
 | Anomaly | Outstanding — requires interactive Colab/model execution. |
 | Consolidation | Outstanding — requires interactive Colab/model execution. |
 | Budget | Outstanding — requires interactive Colab/model execution. |
@@ -48,3 +48,7 @@ No Stage 4 scenario was run in this workspace: no active Colab runtime was avail
 | Isolated PostgreSQL integration suite | Not executed — `TEST_DATABASE_URL` is not configured; do not use `club-chatbot`. |
 
 Stage 4 remains incomplete until the five live scenario outcomes and an isolated PostgreSQL integration run are recorded from actual execution.
+
+### Disruption failure diagnosis and correction status
+
+The read RPC returns `message_id`, `supplier_name`, `received_on` and `message_body`; it does not return `supplier_id`. The prior lead-override code required `supplier_id == "north"`, so it ignored the actual returned message. The local fix matches the seeded message ID and the returned North Paper Co. name, then validates the reported old lead against North's two-day master value before applying the 21-day scenario-only override. The West order check now compares the actual read-RPC supplier name `West Supply Co.`. These changes require a fresh Colab rerun; no scenario is marked passed based on the code or unit test.
