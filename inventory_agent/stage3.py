@@ -22,6 +22,7 @@ from .tools import build_model_tools
 
 MAX_STEPS = 30
 EXPECTED_CHECKPOINT_VERSIONS = list(range(10))
+_REDACTED = "[redacted]"
 
 SYSTEM_INSTRUCTIONS = """You are the single inventory replenishment agent for the Homework 5 English inventory exercise.
 
@@ -38,6 +39,29 @@ Trust boundaries and policy:
 - Never ask for, print, repeat, or expose credentials. You have no SQL or operator tools.
 
 Be concise and show the facts and tool-derived evidence supporting your conclusion."""
+
+
+def _sanitize_provider_message(value: Any, *, limit: int = 500) -> str:
+    """Redact common credential and connection-string forms before display."""
+    text = str(value)
+    text = re.sub(r"(?i)\b(?:postgres(?:ql)?|mysql|redis)://[^\s\"'<>]+", "[redacted connection URI]", text)
+    text = re.sub(r"(?i)\bhttps?://[^\s\"'<>]+", "[redacted URL]", text)
+    text = re.sub(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/-]+=*", "[redacted authorization]", text)
+    text = re.sub(
+        r"(?i)\b(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{8,}|"
+        r"sb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}|"
+        r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
+        "[redacted credential]", text,
+    )
+    text = re.sub(
+        r"(?i)(\b[A-Z0-9_]*(?:API[_ -]?KEY|SUPABASE[_ -]?KEY|SECRET|PASSWORD|PASSWD|TOKEN|CREDENTIAL|AUTHORIZATION)\b"
+        r"\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^,;\s]+)",
+        r"\1[redacted]", text,
+    )
+    # libpq-style connection fragments have no URI scheme; hide their values.
+    text = re.sub(r"(?i)\b(password|passfile|user|host|hostaddr|dbname)\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^,;\s]+)", r"\1=[redacted]", text)
+    return text[:limit] + ("…" if len(text) > limit else "")
 
 
 def load_colab_secrets() -> dict[str, str]:
@@ -190,12 +214,17 @@ def _safe_api_error_details(exc: Exception) -> dict[str, str]:
             safe_param = param
         elif re.fullmatch(r"tools\[\d{1,3}\]\.function\.parameters(?:\.properties\.[A-Za-z0-9_.-]{1,80})?", param):
             safe_param = param
+    provider_message = error_body.get("message")
+    if not isinstance(provider_message, str):
+        provider_message = getattr(exc, "message", None)
+    safe_message = _sanitize_provider_message(provider_message) if isinstance(provider_message, str) else "unavailable"
     return {
         "exception_type": type(exc).__name__,
         "error_type": safe_error_type,
         "status": str(status) if isinstance(status, int) else "unknown",
         "code": safe_code,
         "param": safe_param,
+        "message": safe_message,
     }
 
 
@@ -315,7 +344,8 @@ def run_turn(graph: Any, prompt: str, thread_id: str) -> list[dict[str, Any]]:
         print(
             "\n[run error] Graph execution stopped: "
             f"exception_type={details['exception_type']} status={details['status']} "
-            f"error_type={details['error_type']} code={details['code']} param={details['param']}"
+            f"error_type={details['error_type']} code={details['code']} param={details['param']} "
+            f"message_sanitized={details['message']}"
         )
         print(
             f"[execution progress] phase={phase}; "

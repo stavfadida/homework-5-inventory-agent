@@ -206,7 +206,7 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
     output = capsys.readouterr().out
     assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=invalid_request_error param=reasoning_effort" in output
     for secret_or_message in (
-        "Provider message", "Raw exception text", "synthetic-openai-secret",
+        "Raw exception text", "synthetic-openai-secret",
         "synthetic-supabase-secret", "synthetic password", "synthetic-bearer-secret",
         "synthetic-exception-secret", "postgresql://", "message=",
     ):
@@ -224,7 +224,7 @@ def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
         type = "invalid_request_error"
         code = "synthetic-api-secret-value"
         param = "synthetic-password-value"
-        body = {"error": {"message": "private provider message"}}
+        body = {"error": {"message": "Private provider message; OPENAI_API_KEY=synthetic-message-secret"}}
 
     class FailingGraph:
         def stream(self, *_args, **_kwargs):
@@ -236,7 +236,8 @@ def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
     assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=unknown param=unknown" in output
     assert "synthetic-api-secret-value" not in output
     assert "synthetic-password-value" not in output
-    assert "private provider message" not in output
+    assert "message_sanitized=Private provider message; OPENAI_API_KEY=[redacted]" in output
+    assert "synthetic-message-secret" not in output
     assert "private exception message" not in output
 
 
@@ -270,7 +271,14 @@ def test_run_turn_extracts_nested_openai_sdk_error_body_without_message(capsys):
     _, app = _load_inline_application()
     request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
     body = {"error": {
-        "message": "Private provider message; OPENAI_API_KEY=synthetic-secret",
+        "message": (
+            "Invalid schema for function 'order_total_cost': unsupported exclusiveMinimum; "
+            "OPENAI_API_KEY=\"sk-proj-1234567890synthetic-secret\"; "
+            "SUPABASE_KEY='synthetic-supabase-secret'; "
+            "Bearer synthetic-bearer-secret; "
+            "https://api.example.invalid/?key=synthetic-url-secret; "
+            "postgresql://user:synthetic-password@db.example.invalid/postgres"
+        ),
         "type": "invalid_request_error",
         "code": "invalid_function_parameters",
         "param": "tools[8].function.parameters",
@@ -293,6 +301,37 @@ def test_run_turn_extracts_nested_openai_sdk_error_body_without_message(capsys):
         "exception_type=BadRequestError status=400 error_type=invalid_request_error "
         "code=invalid_function_parameters param=tools[8].function.parameters"
     ) in output
-    assert "Private provider message" not in output
-    assert "Private exception message" not in output
-    assert "synthetic-secret" not in output
+    assert "Invalid schema for function 'order_total_cost'" in output
+    assert "exclusiveMinimum" in output
+    for secret in (
+        "Private exception message", "1234567890synthetic-secret",
+        "synthetic-supabase-secret", "synthetic-bearer-secret",
+        "synthetic-url-secret", "synthetic-password", "https://",
+        "postgresql://",
+    ):
+        assert secret not in output
+
+
+def test_run_turn_uses_sanitized_sdk_message_when_code_and_param_are_absent(capsys):
+    import httpx2
+    from openai import BadRequestError
+
+    _, app = _load_inline_application()
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    body = {"error": {
+        "type": "invalid_request_error",
+        "message": "Invalid request field: max_completion_tokens is not supported.",
+    }}
+    response = httpx2.Response(400, request=request, json=body)
+    error = BadRequestError("SDK exception string is private", response=response, body=body)
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            raise error
+            yield
+
+    app["run_turn"](FailingGraph(), "Analyze only.", "sdk-message-fallback-test")
+    output = capsys.readouterr().out
+    assert "error_type=invalid_request_error code=unknown param=unknown" in output
+    assert "message_sanitized=Invalid request field: max_completion_tokens is not supported." in output
+    assert "SDK exception string is private" not in output
