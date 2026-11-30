@@ -75,7 +75,7 @@ print("Checkpoint preflight:", RUNTIME["checkpoint_report"])
 
 These explicit IDs are stable across notebook/runtime restarts so the same conversation restores from PostgreSQL. Save the IDs if you edit them. A demo reset rotates all IDs. Use a new ID for any independent conversation."""),
         code_cell("""THREAD_IDS = {
-    "disruption": "f2e975f9-7bf0-4bca-8a19-52d222119301",
+    "disruption": "0f02039c-ad76-4efc-8fcd-89b2d7ad3f34",
     "anomaly": "a194d539-7887-4b13-b42c-2f27b7cb0102",
     "consolidation": "6b7312f3-6fe5-4e56-8a1f-741f2ddc0103",
     "budget": "8dd964a7-c7ed-4228-a60c-bbe0f7fd0104",

@@ -95,6 +95,82 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     assert sum(getattr(message, "type", None) == "human" for message in persisted.values["messages"]) == 2
 
 
+def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(capsys):
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    _, app = _load_inline_application()
+
+    class FakeService:
+        def list_inventory(self):
+            return [{"sku": "PAPER-A4"}]
+
+        def predict_stockout(self, sku):
+            raise app["InventoryError"](f"Unknown SKU: {sku}")
+
+    class RecoveringModel:
+        def __init__(self):
+            self.calls = 0
+            self.saw_error_tool_message = False
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "predict_stockout",
+                    "args": {"sku": "paper"},
+                    "id": "bad-sku-call-1",
+                    "type": "tool_call",
+                }])
+            if self.calls == 2:
+                error_message = next(
+                    message for message in messages
+                    if isinstance(message, ToolMessage) and message.tool_call_id == "bad-sku-call-1"
+                )
+                assert error_message.status == "error"
+                self.saw_error_tool_message = True
+                return AIMessage(content="", tool_calls=[{
+                    "name": "list_inventory", "args": {},
+                    "id": "list-after-error-1", "type": "tool_call",
+                }])
+            return AIMessage(content="The valid paper SKU is PAPER-A4.")
+
+    model = RecoveringModel()
+    graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
+    assert len(tools) == 13
+    assert "copy the exact SKU identifier from its results" in app["SYSTEM_INSTRUCTIONS"]
+    app["run_turn"](graph, "Forecast the disruption paper stockout.", "recover-invalid-sku-test")
+    state = graph.get_state({"configurable": {"thread_id": "recover-invalid-sku-test"}})
+    messages = state.values["messages"]
+    error_tool_messages = [
+        message for message in messages
+        if isinstance(message, ToolMessage) and message.tool_call_id == "bad-sku-call-1"
+    ]
+    assert len(error_tool_messages) == 1
+    assert error_tool_messages[0].status == "error"
+    assert "Unknown SKU: paper" in error_tool_messages[0].content
+    assert model.saw_error_tool_message
+    assert model.calls == 3
+    assert not any("Graph execution stopped" in line for line in capsys.readouterr().out.splitlines())
+
+
+def test_notebook_disruption_thread_id_is_fresh_and_stable():
+    import uuid
+
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    setup = next(cell for cell in notebook["cells"]
+                 if cell["cell_type"] == "code" and "scenario_setup" in cell["metadata"].get("tags", []))
+    namespace = {}
+    exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
+    disruption_id = namespace["THREAD_IDS"]["disruption"]
+    assert str(uuid.UUID(disruption_id)) == disruption_id
+    assert disruption_id != "f2e975f9-7bf0-4bca-8a19-52d222119301"
+    builder_source = (ROOT / "scripts" / "build_stage3_notebook.py").read_text(encoding="utf-8")
+    assert f'"disruption": "{disruption_id}"' in builder_source
+
+
 def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
     from langchain_openai import ChatOpenAI
     from inventory_agent.tools import build_model_tools
