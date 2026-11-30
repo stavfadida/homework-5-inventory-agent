@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any, Callable
 
+import httpx
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -32,6 +33,7 @@ Trust boundaries and policy:
 - Use the inventory tools for all arithmetic, supplier prices, order totals, demand and stock calculations. Never invent prices, quantities, dates, costs, stock, or supplier facts.
 - Before calling any SKU-specific tool, call list_inventory and copy the exact SKU identifier from its results. Never invent, abbreviate, normalize, or substitute a SKU.
 - For each request, inspect the relevant scenario data and existing orders first. plan_orders reads existing orders before proposing quantities; create_purchase_order also reads existing orders before attempting a write.
+- If a transport error says a tool call's outcome is unknown, do not automatically retry it. For order writes, inspect existing orders with plan_orders and keep the same stable scenario:supplier idempotency key before any follow-up.
 - Log evidence and rationale with log_decision, including excluded annotated sales IDs and any lead-time overrides with their evidence source.
 - Analysis-only requests may use read tools and log the analysis, but must not create or send orders.
 - Only when the user explicitly requests replenishment, you may create validated drafts and send them as simulated orders without asking for approval. Sending contacts no real supplier.
@@ -253,6 +255,29 @@ def _execution_progress(updates: list[dict[str, Any]]) -> tuple[int, int, str]:
     return requested, received, phase
 
 
+class _ToolTransportFailure(Exception):
+    """Safe marker for a transport failure whose remote completion is unknown."""
+
+    def __init__(self, tool_name: str):
+        self.tool_name = tool_name
+        super().__init__(tool_name)
+
+
+def _handle_expected_tool_error(exc: Exception) -> str:
+    """Convert known inventory/transport failures to safe ToolMessage content."""
+    if isinstance(exc, InventoryError):
+        return f"Inventory tool rejected the request: {exc}"
+    if isinstance(exc, _ToolTransportFailure):
+        if exc.tool_name in {"create_purchase_order", "send_purchase_order", "log_decision"}:
+            return (
+                f"Transport failure in {exc.tool_name}; the write outcome is unknown and may have completed. "
+                "No automatic retry was made. Inspect existing orders with plan_orders and preserve the "
+                "same stable scenario:supplier idempotency key before any follow-up."
+            )
+        return f"Transport failure in {exc.tool_name}; no result was returned and no automatic retry was made."
+    raise exc
+
+
 def _logged_tools(tools: list[StructuredTool]) -> list[StructuredTool]:
     """Retain the exact 13 schemas/names while logging calls and their results."""
     wrapped: list[StructuredTool] = []
@@ -264,6 +289,12 @@ def _logged_tools(tools: list[StructuredTool]) -> list[StructuredTool]:
                 print(f"\n[tool call] {source.name}: {_jsonable(kwargs)}")
                 try:
                     result = source.invoke(kwargs)
+                except InventoryError as exc:
+                    print(f"[tool result] {source.name}: inventory request rejected")
+                    raise
+                except httpx.TransportError as exc:
+                    print(f"[tool result] {source.name}: transport failure; completion may be unknown")
+                    raise _ToolTransportFailure(source.name) from None
                 except Exception as exc:
                     print(f"[tool result] {source.name}: ERROR {type(exc).__name__}; details withheld")
                     raise
@@ -310,10 +341,12 @@ def build_inventory_graph(service: InventoryService, model: Any, checkpointer: A
         raise RuntimeError(f"Expected exactly 13 model tools; found {len(model_tools)}.")
     # log_decision.evidence is intentionally an open-ended JSON object. Keep
     # Chat Completions in its documented non-strict mode for this tool set.
-    model_with_tools = model.bind_tools(model_tools, strict=False)
-    # Expected domain/input errors become correlated ToolMessages so the model
-    # can correct a bad argument; unexpected failures still stop the graph.
-    tool_node = ToolNode(model_tools, handle_tool_errors=InventoryError)
+    model_with_tools = model.bind_tools(
+        model_tools, strict=False, parallel_tool_calls=False,
+    )
+    # Known inventory/transport errors become correlated ToolMessages. Other
+    # exceptions propagate; ToolNode does not silently absorb them.
+    tool_node = ToolNode(model_tools, handle_tool_errors=_handle_expected_tool_error)
 
     def agent_node(state: MessagesState) -> dict[str, list[Any]]:
         response = model_with_tools.invoke([SystemMessage(content=SYSTEM_INSTRUCTIONS), *state["messages"]])

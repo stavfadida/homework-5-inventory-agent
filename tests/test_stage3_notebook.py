@@ -68,7 +68,9 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
 
     class ScriptedModel:
         def __init__(self): self.calls = 0
-        def bind_tools(self, _tools, **_kwargs): return self
+        def bind_tools(self, _tools, **_kwargs):
+            self.bind_options = _kwargs
+            return self
         def invoke(self, _messages):
             self.calls += 1
             if self.calls == 1:
@@ -81,6 +83,7 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     model = ScriptedModel()
     graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
     assert len(tools) == 13
+    assert model.bind_options["parallel_tool_calls"] is False
     app["run_turn"](graph, "Estimate pen demand.", "test-thread-stage3")
     output = capsys.readouterr().out
     result = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
@@ -156,6 +159,81 @@ def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(caps
     assert not any("Graph execution stopped" in line for line in capsys.readouterr().out.splitlines())
 
 
+def test_transport_error_returns_correlated_tool_message_without_retry(capsys):
+    import httpx
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    _, app = _load_inline_application()
+    service = type("FakeService", (), {})()
+    service.create_calls = 0
+
+    def create_order(*_args):
+        service.create_calls += 1
+        raise httpx.RemoteProtocolError("connection dropped after request; details withheld")
+
+    service.create_purchase_order = create_order
+    service.list_inventory = lambda: [{"sku": "PAPER-A4"}]
+    service.get_sales_history = lambda *_args: []
+    service.get_supplier_options = lambda *_args: []
+    service.get_supplier_messages = lambda *_args: []
+    service.estimate_demand = lambda *_args, **_kwargs: {}
+    service.calculate_eoq = lambda *_args: {}
+    service.reorder_point = lambda *_args: {}
+    service.predict_stockout = lambda *_args: {}
+    service.order_total_cost = lambda *_args: {}
+    service.plan_orders = lambda *_args: {"existing_orders": []}
+    service.send_purchase_order = lambda *_args: {}
+    service.log_decision = lambda *_args: {}
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+            self.saw_ambiguous_tool_message = False
+
+        def bind_tools(self, _tools, **kwargs):
+            assert kwargs["parallel_tool_calls"] is False
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "create_purchase_order",
+                    "args": {"scenario": "disruption", "supplier_id": "North", "lines": [
+                        {"sku": "PAPER-A4", "quantity_units": 100},
+                    ]},
+                    "id": "ambiguous-write-call-1",
+                    "type": "tool_call",
+                }])
+            tool_message = next(
+                (message for message in messages
+                 if isinstance(message, ToolMessage) and message.tool_call_id == "ambiguous-write-call-1"),
+                None,
+            )
+            assert tool_message is not None and tool_message.status == "error"
+            assert "outcome is unknown" in tool_message.content
+            assert "No automatic retry was made" in tool_message.content
+            self.saw_ambiguous_tool_message = True
+            return AIMessage(content="The order result is uncertain; inspect existing orders before any follow-up.")
+
+    model = Model()
+    graph, tools = app["build_inventory_graph"](service, model, MemorySaver())
+    assert len(tools) == 13
+    app["run_turn"](graph, "Create the disruption order.", "transport-error-tool-message-test")
+    state = graph.get_state({"configurable": {"thread_id": "transport-error-tool-message-test"}})
+    tool_messages = [message for message in state.values["messages"]
+                     if isinstance(message, ToolMessage)
+                     and message.tool_call_id == "ambiguous-write-call-1"]
+    assert len(tool_messages) == 1
+    assert tool_messages[0].status == "error"
+    assert model.saw_ambiguous_tool_message
+    assert model.calls == 2
+    assert service.create_calls == 1
+    output = capsys.readouterr().out
+    assert "Graph execution stopped" not in output
+    assert "connection dropped after request" not in output
+
+
 def test_notebook_disruption_thread_id_is_fresh_and_stable():
     import uuid
 
@@ -167,6 +245,7 @@ def test_notebook_disruption_thread_id_is_fresh_and_stable():
     disruption_id = namespace["THREAD_IDS"]["disruption"]
     assert str(uuid.UUID(disruption_id)) == disruption_id
     assert disruption_id != "f2e975f9-7bf0-4bca-8a19-52d222119301"
+    assert disruption_id != "0f02039c-ad76-4efc-8fcd-89b2d7ad3f34"
     builder_source = (ROOT / "scripts" / "build_stage3_notebook.py").read_text(encoding="utf-8")
     assert f'"disruption": "{disruption_id}"' in builder_source
 
@@ -179,9 +258,10 @@ def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
         model="gpt-5.4-mini", api_key="offline-placeholder",
         reasoning_effort="none", use_responses_api=False,
     )
-    bound = model.bind_tools(build_model_tools(object()), strict=False)
+    bound = model.bind_tools(build_model_tools(object()), strict=False, parallel_tool_calls=False)
     definitions = bound.kwargs["tools"]
     assert len(definitions) == 13
+    assert bound.kwargs["parallel_tool_calls"] is False
     assert all(definition["type"] == "function" for definition in definitions)
     assert all(definition["function"]["strict"] is False for definition in definitions)
     assert all(definition["function"]["parameters"]["type"] == "object"
