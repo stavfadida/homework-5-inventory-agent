@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "homework5-inventory-agent-stage2"
+version = "0.1.0"
+description = "Deterministic, tested inventory-agent database tools; no LLM included"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "supabase==2.34.1",
+  "langchain-core==1.8.5",
+  "pydantic==2.14.4",
+  "psycopg[binary]==3.3.9",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==9.2.0",
+]
+stage3 = [
+  "langgraph==1.2.24",
+  "langgraph-prebuilt==1.1.3",
+  "langgraph-checkpoint==4.3.2",
+  "langgraph-checkpoint-postgres==3.2.1",
+  "langchain-openai==1.8.5",
+  "psycopg-pool==3.3.3",
+]
+
+[tool.setuptools.packages.find]
+include = ["inventory_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

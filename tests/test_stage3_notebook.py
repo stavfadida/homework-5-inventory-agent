@@ -1,0 +1,129 @@
+"""Run the generated inline graph with no repository package imports or LLM calls."""
+
+import json
+import sys
+from types import ModuleType
+from pathlib import Path
+
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import MemorySaver
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOK = ROOT / "notebooks" / "stage3_inventory_agent.ipynb"
+
+
+def _load_inline_application():
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    module = ModuleType("inline_colab_application_test")
+    sys.modules[module.__name__] = module
+    namespace = module.__dict__
+    app_cells = [cell for cell in notebook["cells"]
+                 if cell["cell_type"] == "code" and "application_source" in cell["metadata"].get("tags", [])]
+    assert len(app_cells) == 4
+    old_path = list(sys.path)
+    try:
+        sys.path[:] = [entry for entry in sys.path if Path(entry or ".").resolve() != ROOT]
+        for index, cell in enumerate(app_cells):
+            source = "".join(cell["source"])
+            code = compile(source, f"inline-notebook-cell-{index}", "exec")
+            exec(code, namespace)
+    finally:
+        sys.path[:] = old_path
+    return notebook, namespace
+
+
+def test_generated_notebook_is_valid_and_has_no_outputs_or_local_imports():
+    notebook, _ = _load_inline_application()
+    assert notebook["nbformat"] == 4
+    assert all(not cell.get("outputs") and cell.get("execution_count") is None
+               for cell in notebook["cells"] if cell["cell_type"] == "code")
+    assert any("%pip install" in "".join(cell["source"]) for cell in notebook["cells"])
+    for index, cell in enumerate(notebook["cells"]):
+        if cell["cell_type"] == "code":
+            source = "".join(cell["source"])
+            python_source = "\n".join(line for line in source.splitlines()
+                                        if not line.lstrip().startswith("%"))
+            compile(python_source, f"notebook-cell-{index}", "exec")
+
+
+def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
+    _, app = _load_inline_application()
+
+    class FakeService:
+        def list_inventory(self): return []
+        def get_sales_history(self, *args): return []
+        def get_supplier_options(self, *args): return []
+        def get_supplier_messages(self, *args): return []
+        def estimate_demand(self, sku, exclude_sales_ids=()):
+            return {"sku": sku, "daily_demand": "2", "annual_demand": "730",
+                    "excluded_sales_ids": list(exclude_sales_ids)}
+        def calculate_eoq(self, *args): return {}
+        def reorder_point(self, *args): return {}
+        def predict_stockout(self, *args): return {}
+        def order_total_cost(self, *args): return {}
+        def plan_orders(self, *args): return {}
+        def create_purchase_order(self, *args): return {}
+        def send_purchase_order(self, *args): return {}
+        def log_decision(self, *args): return "decision-id"
+
+    class ScriptedModel:
+        def __init__(self): self.calls = 0
+        def bind_tools(self, _tools): return self
+        def invoke(self, _messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "estimate_demand", "args": {"sku": "PEN-BLU"},
+                    "id": "scripted-call-1", "type": "tool_call",
+                }])
+            return AIMessage(content="The scripted demand result is 2 units per day.")
+
+    model = ScriptedModel()
+    graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
+    assert len(tools) == 13
+    app["run_turn"](graph, "Estimate pen demand.", "test-thread-stage3")
+    output = capsys.readouterr().out
+    result = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
+    assert model.calls == 2
+    assert any(getattr(message, "name", None) == "estimate_demand" for message in result.values["messages"])
+    assert "[agent message]" in output
+    assert "[agent tool request] estimate_demand" in output
+    assert "[tool call] estimate_demand" in output
+    assert "[tool result] estimate_demand" in output
+    app["run_turn"](graph, "Continue the same conversation.", "test-thread-stage3")
+    persisted = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
+    assert sum(getattr(message, "type", None) == "human" for message in persisted.values["messages"]) == 2
+
+
+def test_checkpoint_preflight_checks_only_existing_versions_and_pooler_uri():
+    _, app = _load_inline_application()
+
+    class Cursor:
+        def __init__(self): self.query = None
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, query): self.query = query
+        def fetchone(self): return ("inventory_checkpoints", "inventory_checkpoints")
+        def fetchall(self): return [(version,) for version in range(10)]
+
+    class Connection:
+        def __init__(self): self.executed = []
+        def cursor(self): return CursorForConnection(self)
+
+    class CursorForConnection(Cursor):
+        def __init__(self, connection):
+            super().__init__()
+            self.connection = connection
+        def execute(self, query):
+            assert query.lstrip().lower().startswith("select ")
+            self.connection.executed.append(query)
+            self.query = query
+
+    connection = Connection()
+    report = app["verify_checkpoint_schema"](connection)
+    assert report["schema"] == "inventory_checkpoints"
+    assert report["migration_versions"] == list(range(10))
+    assert len(connection.executed) == 2
+    assert app["validate_pooler_uri"](
+        "postgresql://aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require"
+    ).endswith("sslmode=require")
