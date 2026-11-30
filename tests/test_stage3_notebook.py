@@ -68,7 +68,7 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
 
     class ScriptedModel:
         def __init__(self): self.calls = 0
-        def bind_tools(self, _tools): return self
+        def bind_tools(self, _tools, **_kwargs): return self
         def invoke(self, _messages):
             self.calls += 1
             if self.calls == 1:
@@ -93,6 +93,26 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     app["run_turn"](graph, "Continue the same conversation.", "test-thread-stage3")
     persisted = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
     assert sum(getattr(message, "type", None) == "human" for message in persisted.values["messages"]) == 2
+
+
+def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
+    from langchain_openai import ChatOpenAI
+    from inventory_agent.tools import build_model_tools
+
+    model = ChatOpenAI(
+        model="gpt-5.4-mini", api_key="offline-placeholder",
+        reasoning_effort="none", use_responses_api=False,
+    )
+    bound = model.bind_tools(build_model_tools(object()), strict=False)
+    definitions = bound.kwargs["tools"]
+    assert len(definitions) == 13
+    assert all(definition["type"] == "function" for definition in definitions)
+    assert all(definition["function"]["strict"] is False for definition in definitions)
+    assert all(definition["function"]["parameters"]["type"] == "object"
+               for definition in definitions)
+    decision = next(item["function"] for item in definitions
+                    if item["function"]["name"] == "log_decision")
+    assert decision["parameters"]["properties"]["evidence"]["additionalProperties"] is True
 
 
 def test_checkpoint_preflight_checks_only_existing_versions_and_pooler_uri():

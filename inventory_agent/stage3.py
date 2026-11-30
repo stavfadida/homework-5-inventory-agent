@@ -264,7 +264,9 @@ def build_inventory_graph(service: InventoryService, model: Any, checkpointer: A
     model_tools = _logged_tools(build_model_tools(service))
     if len(model_tools) != 13:
         raise RuntimeError(f"Expected exactly 13 model tools; found {len(model_tools)}.")
-    model_with_tools = model.bind_tools(model_tools)
+    # log_decision.evidence is intentionally an open-ended JSON object. Keep
+    # Chat Completions in its documented non-strict mode for this tool set.
+    model_with_tools = model.bind_tools(model_tools, strict=False)
     tool_node = ToolNode(model_tools)
 
     def agent_node(state: MessagesState) -> dict[str, list[Any]]:
