@@ -240,6 +240,10 @@ def create_runtime() -> dict[str, Any]:
     model = ChatOpenAI(
         model=secrets["OPENAI_MODEL"],
         api_key=secrets["OPENAI_API_KEY"],
+        reasoning_effort="none",
+        # langchain-openai auto-routes gpt-6 tool calls to Responses; this model
+        # requires Chat Completions, so pin the transport explicitly.
+        use_responses_api=False,
         timeout=30,
         max_retries=2,
     )
