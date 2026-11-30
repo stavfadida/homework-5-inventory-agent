@@ -182,6 +182,7 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
 
     class FakeAPIError(Exception):
         status_code = 400
+        type = "invalid_request_error"
         code = "invalid_request_error"
         param = "reasoning_effort"
         message = (
@@ -203,7 +204,7 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
 
     app["run_turn"](FailingGraph(), "Inspect stock.", "sanitized-error-test")
     output = capsys.readouterr().out
-    assert "type=FakeAPIError status=400 code=invalid_request_error param=reasoning_effort" in output
+    assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=invalid_request_error param=reasoning_effort" in output
     for secret_or_message in (
         "Provider message", "Raw exception text", "synthetic-openai-secret",
         "synthetic-supabase-secret", "synthetic password", "synthetic-bearer-secret",
@@ -220,6 +221,7 @@ def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
 
     class FakeAPIError(Exception):
         status_code = 400
+        type = "invalid_request_error"
         code = "synthetic-api-secret-value"
         param = "synthetic-password-value"
         body = {"error": {"message": "private provider message"}}
@@ -231,7 +233,7 @@ def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
 
     app["run_turn"](FailingGraph(), "Analyze only.", "untrusted-fields-test")
     output = capsys.readouterr().out
-    assert "type=FakeAPIError status=400 code=unknown param=unknown" in output
+    assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=unknown param=unknown" in output
     assert "synthetic-api-secret-value" not in output
     assert "synthetic-password-value" not in output
     assert "private provider message" not in output
@@ -243,6 +245,7 @@ def test_run_turn_identifies_openai_error_before_tool_execution(capsys):
 
     class FakeAPIError(Exception):
         status_code = 400
+        type = "invalid_request_error"
         code = "invalid_request_error"
         param = "tools"
         message = "Tool schema rejected."
@@ -254,7 +257,42 @@ def test_run_turn_identifies_openai_error_before_tool_execution(capsys):
 
     app["run_turn"](FailingGraph(), "Analyze disruption.", "pre-tool-error-test")
     output = capsys.readouterr().out
-    assert "type=FakeAPIError status=400 code=invalid_request_error param=tools" in output
+    assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=invalid_request_error param=tools" in output
     assert "phase=before any model tool request or tool execution" in output
     assert "tool_calls_requested=0" in output
     assert "tool_results_received=0" in output
+
+
+def test_run_turn_extracts_nested_openai_sdk_error_body_without_message(capsys):
+    import httpx2
+    from openai import BadRequestError
+
+    _, app = _load_inline_application()
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    body = {"error": {
+        "message": "Private provider message; OPENAI_API_KEY=synthetic-secret",
+        "type": "invalid_request_error",
+        "code": "invalid_function_parameters",
+        "param": "tools[8].function.parameters",
+    }}
+    response = httpx2.Response(400, request=request, json=body)
+    error = BadRequestError(
+        "Private exception message with synthetic-secret",
+        response=response,
+        body=body,
+    )
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            raise error
+            yield
+
+    app["run_turn"](FailingGraph(), "Analyze only.", "openai-sdk-error-shape-test")
+    output = capsys.readouterr().out
+    assert (
+        "exception_type=BadRequestError status=400 error_type=invalid_request_error "
+        "code=invalid_function_parameters param=tools[8].function.parameters"
+    ) in output
+    assert "Private provider message" not in output
+    assert "Private exception message" not in output
+    assert "synthetic-secret" not in output

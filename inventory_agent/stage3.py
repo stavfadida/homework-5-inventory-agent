@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -159,15 +160,20 @@ def _safe_api_error_details(exc: Exception) -> dict[str, str]:
     def field(name: str) -> Any:
         return getattr(exc, name, None) or error_body.get(name)
 
+    error_type = field("type")
     code = field("code")
     param = field("param")
-    # These fields are normally short identifiers. Restrict output to known
-    # protocol values so malformed provider data cannot smuggle arbitrary text.
+    # Keep the fields useful while limiting them to provider-style identifiers.
+    safe_types = {
+        "invalid_request_error", "authentication_error", "permission_error",
+        "not_found_error", "rate_limit_error", "server_error", "api_error",
+    }
     safe_codes = {
-        "invalid_api_key", "invalid_request_error", "rate_limit_exceeded",
-        "insufficient_quota", "model_not_found", "context_length_exceeded",
-        "server_error", "content_policy_violation", "unsupported_value",
-        "unsupported_parameter", "tool_call_failed",
+        "invalid_api_key", "invalid_request_error", "invalid_function_parameters",
+        "rate_limit_exceeded", "insufficient_quota", "model_not_found",
+        "context_length_exceeded", "server_error", "content_policy_violation",
+        "unsupported_value", "unsupported_parameter", "tool_call_failed",
+        "invalid_value", "invalid_json",
     }
     safe_params = {
         "model", "messages", "tools", "tool_choice", "reasoning_effort",
@@ -176,10 +182,17 @@ def _safe_api_error_details(exc: Exception) -> dict[str, str]:
         "stop", "frequency_penalty", "presence_penalty", "user",
         "logprobs", "top_logprobs",
     }
+    safe_error_type = str(error_type) if isinstance(error_type, str) and error_type in safe_types else "unknown"
     safe_code = str(code) if isinstance(code, str) and code in safe_codes else "unknown"
-    safe_param = str(param) if isinstance(param, str) and param in safe_params else "unknown"
+    safe_param = "unknown"
+    if isinstance(param, str):
+        if param in safe_params:
+            safe_param = param
+        elif re.fullmatch(r"tools\[\d{1,3}\]\.function\.parameters(?:\.properties\.[A-Za-z0-9_.-]{1,80})?", param):
+            safe_param = param
     return {
-        "type": type(exc).__name__,
+        "exception_type": type(exc).__name__,
+        "error_type": safe_error_type,
         "status": str(status) if isinstance(status, int) else "unknown",
         "code": safe_code,
         "param": safe_param,
@@ -301,8 +314,8 @@ def run_turn(graph: Any, prompt: str, thread_id: str) -> list[dict[str, Any]]:
         requested, received, phase = _execution_progress(updates)
         print(
             "\n[run error] Graph execution stopped: "
-            f"type={details['type']} status={details['status']} code={details['code']} "
-            f"param={details['param']}"
+            f"exception_type={details['exception_type']} status={details['status']} "
+            f"error_type={details['error_type']} code={details['code']} param={details['param']}"
         )
         print(
             f"[execution progress] phase={phase}; "
