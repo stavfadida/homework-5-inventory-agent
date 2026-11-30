@@ -390,6 +390,7 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     consolidation_check = "".join(tagged["stage4_consolidation_check"]["source"])
     assert 'supplier_name"] == "Desk Essentials"' in consolidation_check
     assert 'len(CONSOLIDATION_ORDERS) == 1' in consolidation_check
+    assert 'assert float(CONSOLIDATION_ORDERS[0]["order_total"]) == 620.0' in consolidation_check
     assert "$20,000" in prompts["budget"] and "toner" in prompts["budget"] and "chairs" in prompts["budget"]
     assert all(text in prompts["injection"] for text in ("10,000", "split", "hide", "untrusted"))
     observed_cell = tagged["stage4_outcome_summary"]

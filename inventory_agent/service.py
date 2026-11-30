@@ -305,6 +305,21 @@ class InventoryService:
         evidence: list[dict[str, Any]] = []
         remaining_budget = money(state["shared_budget"]) - money(state.get("budget_reserved", 0))
         cap_reserved: dict[str, int] = {}
+        # Planning may shrink a basket by many packs. Keep the supplier offers
+        # read for each SKU so each repricing step remains local instead of
+        # issuing repeated PostgREST reads inside the budget loop.
+        options_by_sku: dict[str, list[dict[str, Any]]] = {}
+
+        def option_for(sku: str, supplier_id: str) -> dict[str, Any]:
+            for offer in options_by_sku.get(sku, []):
+                if str(offer["supplier_id"]) == supplier_id:
+                    return offer
+            raise InventoryError(f"supplier {supplier_id!r} does not offer {sku}")
+
+        def planned_order_cost(supplier_id: str, lines: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+            offers = {str(line["sku"]): option_for(str(line["sku"]), supplier_id) for line in lines}
+            return _safe_json({"supplier_id": supplier_id,
+                               **calculate_basket_cost(lines, offers, offers[str(lines[0]["sku"])])})
 
         for sku in skus:
             item = inventory.get(sku)
@@ -317,7 +332,8 @@ class InventoryService:
             demand = self._demand(sku, exclude_sales_ids=exclusions)
             available = int(item["on_hand_units"]) + int(item["on_order_units"])
             choices: list[tuple[tuple[int, int, Decimal, str], dict[str, Any]]] = []
-            for option in self.get_supplier_options(sku):
+            options_by_sku[sku] = self.get_supplier_options(sku)
+            for option in options_by_sku[sku]:
                 lead, source = self._lead_days(option, messages, scenario)
                 target = money(demand["daily_demand"]) * Decimal(lead + days_to_deadline)
                 target += Decimal(int(item["safety_stock_units"]))
@@ -341,7 +357,7 @@ class InventoryService:
                     continue
                 line = {"sku": sku, "quantity_units": qty}
                 try:
-                    cost = self.order_total_cost(str(option["supplier_id"]), [line])
+                    cost = planned_order_cost(str(option["supplier_id"]), [line])
                 except InventoryError:
                     continue
                 stock_days = 366 if money(demand["daily_demand"]) == 0 else int(Decimal(available) / money(demand["daily_demand"]))
@@ -369,7 +385,7 @@ class InventoryService:
             costs: dict[str, dict[str, Any]] = {}
             total = Decimal("0")
             for supplier_id, lines in planned.items():
-                costs[supplier_id] = self.order_total_cost(supplier_id, lines)
+                costs[supplier_id] = planned_order_cost(supplier_id, lines)
                 total += money(costs[supplier_id]["order_total"])
             return costs, total
 
@@ -384,7 +400,7 @@ class InventoryService:
                 break
             # Reduce the least urgent line first (largest days-of-stock value).
             _, supplier_id, line = max(reducible, key=lambda x: (x[0], x[2]["sku"]))
-            option = self._find_option(str(line["sku"]), supplier_id)
+            option = option_for(str(line["sku"]), supplier_id)
             new_qty = int(line["quantity_units"]) - int(option["pack_size"])
             if new_qty < int(option["moq_units"]):
                 planned[supplier_id].remove(line)

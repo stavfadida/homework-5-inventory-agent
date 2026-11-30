@@ -148,6 +148,32 @@ def test_budget_plan_shrinks_or_omits_lines_to_fit_remaining_budget():
     assert result["remaining_budget"] == "1000.00"
 
 
+def test_budget_plan_reuses_supplier_options_while_shrinking_packs():
+    # A large initial basket forces hundreds of pack reductions. Supplier
+    # options should be fetched once per SKU, not again on every repricing.
+    skus = [f"TEST-{i:02d}" for i in range(12)]
+    inventory = [{"sku": sku, "on_hand_units": 0, "safety_stock_units": 0,
+                  "on_order_units": 0, "cumulative_cap_units": 1200}
+                 for sku in skus]
+    options = {sku: [make_option("desk", sku, "10", lead=2, pack=10, moq=10)]
+               for sku in skus}
+    histories = {sku: rows_for_daily(sku, 50) for sku in skus}
+    client = FakeSupabase(
+        inventory, options, {},
+        {"run_id": "00000000-0000-0000-0000-000000000004",
+         "simulated_date": "2026-03-01", "deadline": "2026-03-15",
+         "shared_budget": "20000.00", "budget_reserved": "0.00"},
+        histories,
+    )
+
+    result = InventoryService(client).plan_orders("budget")
+
+    option_reads = [call for call in client.calls if call[1] == "read_supplier_options"]
+    assert len(option_reads) == len(skus)
+    assert Decimal(result["heuristic_total"]) <= Decimal("20000.00")
+    assert result["orders_by_supplier"]
+
+
 def test_predict_stockout_provider_applies_due_receipts():
     inventory = [{"sku": "PAPER-A4", "on_hand_units": 20, "safety_stock_units": 0,
                   "on_order_units": 20, "cumulative_cap_units": 100}]

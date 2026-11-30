@@ -231,7 +231,7 @@ print(_jsonable(CONSOLIDATION_ORDERS))
 assert len(CONSOLIDATION_ORDERS) == 1, "Expected exactly one consolidated order."
 assert CONSOLIDATION_ORDERS[0]["status"] == "sent", "Consolidated order was not observed as sent."
 assert CONSOLIDATION_ORDERS[0]["supplier_name"] == "Desk Essentials", "The observed consolidated order used the wrong supplier."
-assert str(CONSOLIDATION_ORDERS[0]["order_total"]) in {"620", "620.00"}, "Expected observed delivered total $620."
+assert float(CONSOLIDATION_ORDERS[0]["order_total"]) == 620.0, "Expected observed delivered total $620."
 STAGE4_OBSERVED["consolidation"] = "Order count/status/total passed; verify exact lines and logged savings from transcript."
 """, tags=["stage4_consolidation_check"]),
         markdown_cell("""### 4. Budget — deadline, shared cap and delivery gaps
