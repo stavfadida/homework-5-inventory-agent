@@ -153,3 +153,88 @@ def test_pooler_validation_sanitizes_urllib_port_cast_failures():
     assert settings["port"] == "5432"
     assert invisible_suffix not in normalized
     assert "postgresql://" not in normalized
+
+
+def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
+    from langchain_core.messages import AIMessage
+
+    _, app = _load_inline_application()
+
+    class FakeAPIError(Exception):
+        status_code = 400
+        code = "invalid_request_error"
+        param = "reasoning_effort"
+        message = (
+            "Provider message includes OPENAI_API_KEY=synthetic-openai-secret, "
+            "SUPABASE_KEY=synthetic-supabase-secret, password='synthetic password', "
+            "Bearer synthetic-bearer-secret, and postgresql://user:secret@host/db"
+        )
+
+        def __str__(self):
+            return "Raw exception text with synthetic-exception-secret"
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            yield {"agent": {"messages": [AIMessage(content="", tool_calls=[{
+                "name": "list_inventory", "args": {}, "id": "call-1", "type": "tool_call",
+            }])]}}
+            yield {"tools": {"messages": ["result returned"]}}
+            raise FakeAPIError("provider error")
+
+    app["run_turn"](FailingGraph(), "Inspect stock.", "sanitized-error-test")
+    output = capsys.readouterr().out
+    assert "type=FakeAPIError status=400 code=invalid_request_error param=reasoning_effort" in output
+    for secret_or_message in (
+        "Provider message", "Raw exception text", "synthetic-openai-secret",
+        "synthetic-supabase-secret", "synthetic password", "synthetic-bearer-secret",
+        "synthetic-exception-secret", "postgresql://", "message=",
+    ):
+        assert secret_or_message not in output
+    assert "phase=after 1 tool result(s)" in output
+    assert "tool_calls_requested=1" in output
+    assert "tool_results_received=1" in output
+
+
+def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
+    _, app = _load_inline_application()
+
+    class FakeAPIError(Exception):
+        status_code = 400
+        code = "synthetic-api-secret-value"
+        param = "synthetic-password-value"
+        body = {"error": {"message": "private provider message"}}
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            raise FakeAPIError("private exception message")
+            yield
+
+    app["run_turn"](FailingGraph(), "Analyze only.", "untrusted-fields-test")
+    output = capsys.readouterr().out
+    assert "type=FakeAPIError status=400 code=unknown param=unknown" in output
+    assert "synthetic-api-secret-value" not in output
+    assert "synthetic-password-value" not in output
+    assert "private provider message" not in output
+    assert "private exception message" not in output
+
+
+def test_run_turn_identifies_openai_error_before_tool_execution(capsys):
+    _, app = _load_inline_application()
+
+    class FakeAPIError(Exception):
+        status_code = 400
+        code = "invalid_request_error"
+        param = "tools"
+        message = "Tool schema rejected."
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            raise FakeAPIError("provider error")
+            yield  # Make this a generator without producing an event.
+
+    app["run_turn"](FailingGraph(), "Analyze disruption.", "pre-tool-error-test")
+    output = capsys.readouterr().out
+    assert "type=FakeAPIError status=400 code=invalid_request_error param=tools" in output
+    assert "phase=before any model tool request or tool execution" in output
+    assert "tool_calls_requested=0" in output
+    assert "tool_results_received=0" in output

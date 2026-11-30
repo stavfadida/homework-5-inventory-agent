@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from langchain_core.messages import AIMessage, SystemMessage
@@ -143,6 +144,71 @@ def _jsonable(value: Any) -> str:
         return repr(value)
 
 
+def _safe_api_error_details(exc: Exception) -> dict[str, str]:
+    """Extract only safe structured fields; never read provider message text."""
+    body = getattr(exc, "body", None)
+    error_body: Mapping[str, Any] = {}
+    if isinstance(body, Mapping):
+        candidate = body.get("error", body)
+        if isinstance(candidate, Mapping):
+            error_body = candidate
+
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+
+    def field(name: str) -> Any:
+        return getattr(exc, name, None) or error_body.get(name)
+
+    code = field("code")
+    param = field("param")
+    # These fields are normally short identifiers. Restrict output to known
+    # protocol values so malformed provider data cannot smuggle arbitrary text.
+    safe_codes = {
+        "invalid_api_key", "invalid_request_error", "rate_limit_exceeded",
+        "insufficient_quota", "model_not_found", "context_length_exceeded",
+        "server_error", "content_policy_violation", "unsupported_value",
+        "unsupported_parameter", "tool_call_failed",
+    }
+    safe_params = {
+        "model", "messages", "tools", "tool_choice", "reasoning_effort",
+        "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "response_format", "stream", "parallel_tool_calls", "seed", "n",
+        "stop", "frequency_penalty", "presence_penalty", "user",
+        "logprobs", "top_logprobs",
+    }
+    safe_code = str(code) if isinstance(code, str) and code in safe_codes else "unknown"
+    safe_param = str(param) if isinstance(param, str) and param in safe_params else "unknown"
+    return {
+        "type": type(exc).__name__,
+        "status": str(status) if isinstance(status, int) else "unknown",
+        "code": safe_code,
+        "param": safe_param,
+    }
+
+
+def _execution_progress(updates: list[dict[str, Any]]) -> tuple[int, int, str]:
+    """Count streamed model tool requests and ToolNode results before a failure."""
+    requested = 0
+    received = 0
+    for update in updates:
+        if not isinstance(update, Mapping):
+            continue
+        agent_delta = update.get("agent")
+        if isinstance(agent_delta, Mapping):
+            for message in agent_delta.get("messages", ()):
+                requested += len(getattr(message, "tool_calls", ()) or ())
+        tool_delta = update.get("tools")
+        if isinstance(tool_delta, Mapping):
+            received += len(tool_delta.get("messages", ()) or ())
+    if received:
+        phase = f"after {received} tool result(s)"
+    elif requested:
+        phase = f"after {requested} tool request(s), before any tool result; execution may have started"
+    else:
+        phase = "before any model tool request or tool execution"
+    return requested, received, phase
+
+
 def _logged_tools(tools: list[StructuredTool]) -> list[StructuredTool]:
     """Retain the exact 13 schemas/names while logging calls and their results."""
     wrapped: list[StructuredTool] = []
@@ -229,7 +295,17 @@ def run_turn(graph: Any, prompt: str, thread_id: str) -> list[dict[str, Any]]:
         for update in graph.stream({"messages": [("user", prompt)]}, config, stream_mode="updates"):
             updates.append(update)
     except Exception as exc:
-        print("\n[run error] Graph execution stopped:", type(exc).__name__, "details withheld")
+        details = _safe_api_error_details(exc)
+        requested, received, phase = _execution_progress(updates)
+        print(
+            "\n[run error] Graph execution stopped: "
+            f"type={details['type']} status={details['status']} code={details['code']} "
+            f"param={details['param']}"
+        )
+        print(
+            f"[execution progress] phase={phase}; "
+            f"tool_calls_requested={requested}; tool_results_received={received}"
+        )
         print("If this occurred during create_purchase_order or send_purchase_order, the operation may have completed. Inspect existing orders with plan_orders before any retry; do not assume the write failed.")
         return updates
     return updates
