@@ -124,6 +124,32 @@ def test_checkpoint_preflight_checks_only_existing_versions_and_pooler_uri():
     assert report["schema"] == "inventory_checkpoints"
     assert report["migration_versions"] == list(range(10))
     assert len(connection.executed) == 2
-    assert app["validate_pooler_uri"](
+    normalized = app["validate_pooler_uri"](
         "postgresql://aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require"
-    ).endswith("sslmode=require")
+    )
+    connection_settings = app["conninfo_to_dict"](normalized)
+    assert connection_settings["host"] == "aws-0-eu-central-1.pooler.supabase.com"
+    assert connection_settings["port"] == "5432"
+    assert connection_settings["sslmode"] == "require"
+
+
+def test_pooler_validation_sanitizes_urllib_port_cast_failures():
+    import pytest
+    from urllib.parse import urlparse
+
+    _, app = _load_inline_application()
+    # A zero-width character after 5432 is visually easy to miss and reproduces
+    # the reported port-cast error while keeping the example credential-free.
+    invisible_suffix = chr(0x200B)
+    placeholder_uri = (
+        "postgresql://aws-0-eu-central-1.pooler.supabase.com:5432"
+        f"{invisible_suffix}/"
+        "postgres?sslmode=require"
+    )
+    with pytest.raises(ValueError, match="Port could not be cast to integer value"):
+        _ = urlparse(placeholder_uri).port
+    normalized = app["validate_pooler_uri"](placeholder_uri)
+    settings = app["conninfo_to_dict"](normalized)
+    assert settings["port"] == "5432"
+    assert invisible_suffix not in normalized
+    assert "postgresql://" not in normalized

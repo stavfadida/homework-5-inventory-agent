@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse, urlunparse
 
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool
 from supabase import ClientOptions, create_client
 
@@ -61,23 +62,39 @@ def load_colab_secrets() -> dict[str, str]:
 
 
 def validate_pooler_uri(uri: str) -> str:
-    """Require Supabase session pooler on SSL port 5432 and set safe search_path."""
-    parsed = urlparse(uri)
-    query = parse_qs(parsed.query, keep_blank_values=True)
-    if parsed.scheme not in {"postgres", "postgresql"}:
-        raise ValueError("SUPABASE_DB_URI must be a PostgreSQL URI.")
-    if not parsed.hostname or not parsed.hostname.endswith(".pooler.supabase.com"):
+    """Validate the PostgreSQL URI using libpq parsing without exposing secrets.
+
+    urllib's ParseResult.port raises while interpreting authority text and can
+    leak that text in its exception. Psycopg uses PostgreSQL/libpq URI parsing,
+    which gives us the port as a string to validate without that conversion.
+    """
+    try:
+        settings = conninfo_to_dict(uri)
+    except Exception:
+        raise ValueError("SUPABASE_DB_URI must be a valid PostgreSQL connection URI; its value was not displayed.") from None
+    hostname = settings.get("host", "")
+    if not hostname or not hostname.lower().endswith(".pooler.supabase.com"):
         raise ValueError("Use the Supabase session-pooler host for SUPABASE_DB_URI.")
-    if parsed.port != 5432:
+    raw_port = settings.get("port", "5432")
+    # Colab/browser copy-paste can introduce invisible Unicode format marks in
+    # the port. Normalize only such marks (and surrounding whitespace), then
+    # require the exact approved port; credentials and other URI fields remain
+    # untouched.
+    port = "".join(
+        character for character in str(raw_port).strip()
+        if unicodedata.category(character) != "Cf"
+    )
+    if port != "5432":
         raise ValueError("Use the Supabase session pooler on port 5432.")
-    if query.get("sslmode", [""])[0].lower() not in {"require", "verify-ca", "verify-full"}:
+    settings["port"] = "5432"
+    if settings.get("sslmode", "").lower() not in {"require", "verify-ca", "verify-full"}:
         raise ValueError("SUPABASE_DB_URI must require TLS using sslmode=require or stronger.")
     # Keep query options free of a user-controlled search_path override.
-    query.pop("options", None)
-    flattened = [(key, value) for key, values in query.items() for value in values]
-    from urllib.parse import urlencode
-
-    return urlunparse(parsed._replace(query=urlencode(flattened)))
+    settings.pop("options", None)
+    try:
+        return make_conninfo(**settings)
+    except Exception:
+        raise ValueError("SUPABASE_DB_URI could not be normalized as a PostgreSQL connection URI; its value was not displayed.") from None
 
 
 def verify_checkpoint_schema(connection: Any) -> dict[str, Any]:
