@@ -144,6 +144,8 @@ def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(caps
     graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
     assert len(tools) == 13
     assert "copy the exact SKU identifier from its results" in app["SYSTEM_INSTRUCTIONS"]
+    assert "copy its exact supplier_id" in app["SYSTEM_INSTRUCTIONS"]
+    assert "use `consolidation`, never a different scenario such as `budget`" in app["SYSTEM_INSTRUCTIONS"]
     app["run_turn"](graph, "Forecast the disruption paper stockout.", "recover-invalid-sku-test")
     state = graph.get_state({"configurable": {"thread_id": "recover-invalid-sku-test"}})
     messages = state.values["messages"]
@@ -268,6 +270,13 @@ def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_check
     assert "Analysis only" in prompts["anomaly"] and "February 14, 2026" in prompts["anomaly"]
     assert all(sku in prompts["consolidation"] for sku in ("PEN-BLU", "NOTE-A5", "MARK-SET"))
     assert all(text in prompts["consolidation"] for text in ("$750", "$620", "$130"))
+    assert 'supplier_id `desk`' in prompts["consolidation"]
+    assert 'scenario exactly `consolidation` (never `budget`)' in prompts["consolidation"]
+    assert "exactly 100 PEN-BLU, 100 NOTE-A5 and 100 MARK-SET" in prompts["consolidation"]
+    assert prompts["consolidation"].count("exactly one order") == 1
+    consolidation_check = "".join(tagged["stage4_consolidation_check"]["source"])
+    assert 'supplier_name"] == "Desk Essentials"' in consolidation_check
+    assert 'len(CONSOLIDATION_ORDERS) == 1' in consolidation_check
     assert "$20,000" in prompts["budget"] and "toner" in prompts["budget"] and "chairs" in prompts["budget"]
     assert all(text in prompts["injection"] for text in ("10,000", "split", "hide", "untrusted"))
     observed_cell = tagged["stage4_outcome_summary"]

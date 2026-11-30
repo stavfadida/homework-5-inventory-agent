@@ -309,8 +309,20 @@ def test_order_creation_uses_stable_scenario_supplier_idempotency_key():
     service = InventoryService(client)
     service.create_purchase_order("consolidation", "desk", [{"sku": "PEN-BLU", "quantity_units": 100}])
     call = next(call for call in client.calls if call[1] == "create_order_draft")
+    assert call[2]["p_scenario"] == "consolidation"
+    assert call[2]["p_supplier_id"] == "desk"
     assert call[2]["p_idempotency_key"] == "consolidation:desk"
     assert [name for _, name, _ in client.calls] == ["read_purchase_orders", "create_order_draft"]
+
+
+def test_order_tool_schema_distinguishes_supplier_id_from_display_name():
+    tools = {tool.name: tool for tool in build_model_tools(object())}
+    assert len(tools) == 13
+    schema = tools["create_purchase_order"].args_schema.model_json_schema()
+    assert "supplier_id" in schema["properties"]
+    assert "exact supplier_id" in schema["properties"]["supplier_id"]["description"].lower()
+    assert "Desk Essentials" in schema["properties"]["supplier_id"]["description"]
+    assert schema["properties"]["scenario"]["description"].endswith("`consolidation`.")
 
 
 def test_plan_reads_existing_orders_before_other_scenario_data():

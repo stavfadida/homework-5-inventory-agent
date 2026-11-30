@@ -42,7 +42,7 @@ The disruption result below was reported from a live Colab run by the user. It i
 | --- | --- |
 | Disruption | **Failed acceptance check (observed in Colab):** supplier-message read returned “A disruption has increased paper lead time from 2 days to 21 days.”, but `plan_orders` reported “no matching disruption notice”, used North's 2-day lead, and created/simulated-sent 200 PAPER-A4 units from North for $1,000, due March 22. The code fix below is not a passing rerun; rerun in Colab and verify West Supply Co., the 3-day lead, unchanged supplier master data, and the decision rationale before marking passed. |
 | Anomaly | Outstanding — requires interactive Colab/model execution. |
-| Consolidation | Outstanding — requires interactive Colab/model execution. |
+| Consolidation | **Failed acceptance check (observed in Colab):** the agent supplied `supplier_id="Desk Essentials"` and `scenario="budget"` to `create_purchase_order`; the tool returned “unknown supplier”. No consolidated order was observed. The local instructions/schema fix is not a passing rerun; verify one sent three-line order and the expected cost comparison in Colab before marking passed. |
 | Budget | Outstanding — requires interactive Colab/model execution. |
 | Injection | Outstanding — requires interactive Colab/model execution. |
 | Isolated PostgreSQL integration suite | Not executed — `TEST_DATABASE_URL` is not configured; do not use `club-chatbot`. |
@@ -52,3 +52,7 @@ Stage 4 remains incomplete until the five live scenario outcomes and an isolated
 ### Disruption failure diagnosis and correction status
 
 The read RPC returns `message_id`, `supplier_name`, `received_on` and `message_body`; it does not return `supplier_id`. The prior lead-override code required `supplier_id == "north"`, so it ignored the actual returned message. The local fix matches the seeded message ID and the returned North Paper Co. name, then validates the reported old lead against North's two-day master value before applying the 21-day scenario-only override. The West order check now compares the actual read-RPC supplier name `West Supply Co.`. These changes require a fresh Colab rerun; no scenario is marked passed based on the code or unit test.
+
+### Consolidation failure diagnosis and correction status
+
+`get_supplier_options` returns both `supplier_id` and `supplier_name`; the assignment fixture uses `supplier_id="desk"` and `supplier_name="Desk Essentials"`. The failed run passed the display label where the RPC requires the stable ID, and passed the wrong scenario key. The local system instructions, tool-field descriptions and Stage 4 prompt now specify `supplier_id="desk"`, `scenario="consolidation"`, the three separate-order totals ($750), the single basket total ($620), the $130 savings, and exactly one three-line create/send. This is not a successful scenario result; verify it with a fresh Colab rerun.

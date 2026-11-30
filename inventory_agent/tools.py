@@ -32,7 +32,9 @@ class DemandInput(SKUInput):
 
 
 class SupplierSKUInput(SKUInput):
-    supplier_id: StrictStr
+    supplier_id: StrictStr = Field(
+        description="Exact supplier_id returned by get_supplier_options; do not pass the supplier_name display label (Desk Essentials uses `desk`).",
+    )
 
 
 class EOQInput(SupplierSKUInput):
@@ -43,7 +45,9 @@ class EOQInput(SupplierSKUInput):
 
 
 class ScenarioInput(StrictInput):
-    scenario: Scenario
+    scenario: Scenario = Field(
+        description="Exact active scenario key: disruption, anomaly, consolidation, budget, or injection.",
+    )
 
 
 class CostLine(StrictInput):
@@ -52,12 +56,16 @@ class CostLine(StrictInput):
 
 
 class OrderCostInput(StrictInput):
-    supplier_id: StrictStr
+    supplier_id: StrictStr = Field(
+        description="Exact supplier_id returned by get_supplier_options; do not pass the supplier_name display label (Desk Essentials uses `desk`).",
+    )
     lines: list[CostLine] = Field(min_length=1)
 
 
 class CreateOrderInput(OrderCostInput):
-    scenario: Scenario
+    scenario: Scenario = Field(
+        description="Exact active scenario key. For the consolidation exercise this must be `consolidation`.",
+    )
 
 
 class SendOrderInput(StrictInput):
@@ -65,7 +73,9 @@ class SendOrderInput(StrictInput):
 
 
 class DecisionInput(StrictInput):
-    scenario: Scenario
+    scenario: Scenario = Field(
+        description="Exact active scenario key; do not substitute another allowed scenario.",
+    )
     evidence: dict[str, Any]
     rationale: StrictStr = ""
     order_ids: list[StrictStr] = Field(default_factory=list)
