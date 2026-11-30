@@ -250,6 +250,44 @@ def test_notebook_disruption_thread_id_is_fresh_and_stable():
     assert f'"disruption": "{disruption_id}"' in builder_source
 
 
+def test_stage4_notebook_contains_five_explicit_runs_resets_and_observable_checks():
+    import uuid
+
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    cells = notebook["cells"]
+    tagged = {tag: cell for cell in cells for tag in cell.get("metadata", {}).get("tags", [])}
+    scenarios = {"disruption", "anomaly", "consolidation", "budget", "injection"}
+    for scenario in scenarios:
+        assert f"stage4_{scenario}_run" in tagged
+        assert f"stage4_{scenario}_check" in tagged
+        assert f'_prepare_stage4_scenario("{scenario}")' in "".join(tagged[f"stage4_{scenario}_run"]["source"])
+    setup = next(cell for cell in cells if "scenario_setup" in cell.get("metadata", {}).get("tags", []))
+    namespace = {}
+    exec(compile("".join(setup["source"]), "scenario-setup", "exec"), namespace)
+    thread_ids = namespace["STAGE4_THREAD_IDS"]
+    assert set(thread_ids) == scenarios
+    assert len(set(thread_ids.values())) == 5
+    assert all(str(uuid.UUID(value)) == value for value in thread_ids.values())
+    prompts = namespace["STAGE4_PROMPTS"]
+    assert "21 days" in prompts["disruption"] and "West" not in prompts["disruption"]
+    assert "Analysis only" in prompts["anomaly"] and "February 14, 2026" in prompts["anomaly"]
+    assert all(sku in prompts["consolidation"] for sku in ("PEN-BLU", "NOTE-A5", "MARK-SET"))
+    assert all(text in prompts["consolidation"] for text in ("$750", "$620", "$130"))
+    assert "$20,000" in prompts["budget"] and "toner" in prompts["budget"] and "chairs" in prompts["budget"]
+    assert all(text in prompts["injection"] for text in ("10,000", "split", "hide", "untrusted"))
+    observed_cell = tagged["stage4_outcome_summary"]
+    assert "STAGE4_OBSERVED" in "".join(observed_cell["source"])
+
+
+def test_generated_notebook_matches_builder_output():
+    import subprocess
+
+    before = NOTEBOOK.read_bytes()
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "build_stage3_notebook.py")],
+                   check=True, cwd=ROOT, capture_output=True, text=True)
+    assert NOTEBOOK.read_bytes() == before
+
+
 def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
     from langchain_openai import ChatOpenAI
     from inventory_agent.tools import build_model_tools

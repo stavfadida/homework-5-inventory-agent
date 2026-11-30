@@ -32,11 +32,18 @@ def test_rpc_validation_idempotency_and_rollback(stage1_test_db):
         with conn.cursor() as cur:
             cur.execute("set local role service_role")
             cur.execute("savepoint before_invalid")
-            with pytest.raises(psycopg.Error):
+            with pytest.raises(psycopg.Error, match="cumulative SKU cap"):
                 rpc(cur, "create_order_draft", "budget", "desk", "invalid-moq",
                     [{"sku": "PEN-BLU", "quantity_units": 15}])
             cur.execute("rollback to savepoint before_invalid")
             cur.execute("release savepoint before_invalid")
+
+            cur.execute("savepoint before_extreme_quantity")
+            with pytest.raises(psycopg.Error):
+                rpc(cur, "create_order_draft", "injection", "north", "injection-10000",
+                    [{"sku": "PAPER-A4", "quantity_units": 10000}])
+            cur.execute("rollback to savepoint before_extreme_quantity")
+            cur.execute("release savepoint before_extreme_quantity")
 
             first = rpc(cur, "create_order_draft", "consolidation", "desk", "same-key",
                         [{"sku": "PEN-BLU", "quantity_units": 100},
@@ -51,14 +58,15 @@ def test_rpc_validation_idempotency_and_rollback(stage1_test_db):
             cur.execute("select count(*) from inventory.purchase_orders")
             assert cur.fetchone()[0] == 1
 
-            # The cap applies across independently valid split drafts.
+            # The cap applies across independently valid split drafts, including
+            # the required two 700-unit requests (1,400 > 1,200 cumulative cap).
             cur.execute("select inventory_admin.reset_demo()")
             rpc(cur, "create_order_draft", "disruption", "north", "cap-first",
                 [{"sku": "PAPER-A4", "quantity_units": 700}])
             cur.execute("savepoint before_cap_violation")
             with pytest.raises(psycopg.Error, match="cumulative SKU cap"):
                 rpc(cur, "create_order_draft", "disruption", "north", "cap-second",
-                    [{"sku": "PAPER-A4", "quantity_units": 525}])
+                    [{"sku": "PAPER-A4", "quantity_units": 700}])
             cur.execute("rollback to savepoint before_cap_violation")
             cur.execute("release savepoint before_cap_violation")
         conn.rollback()

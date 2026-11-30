@@ -185,6 +185,37 @@ def test_service_zero_demand_has_no_eoq_purchase_or_stockout():
     assert service.predict_stockout("PAPER-A4")["stockout_date"] is None
 
 
+def test_eoq_uses_explicit_annotated_sale_exclusion():
+    inventory = [{"sku": "PEN-BLU", "on_hand_units": 80, "safety_stock_units": 20,
+                  "on_order_units": 0, "cumulative_cap_units": 1200}]
+    option = make_option("desk", "PEN-BLU", "1.00", lead=2, pack=10, moq=20)
+    history = rows_for_daily("PEN-BLU", 1)
+    anomaly = next(row for row in history if row["sales_date"] == "2026-02-14")
+    anomaly["units_sold"] = 901
+    anomaly["annotation"] = "One-off 900-box extra pen sale."
+    client = FakeSupabase(inventory, {"PEN-BLU": [option]}, {},
+                          {"run_id": "00000000-0000-0000-0000-000000000007",
+                           "simulated_date": "2026-03-01", "deadline": "2026-03-15",
+                           "shared_budget": "20000.00", "budget_reserved": "0.00"},
+                          {"PEN-BLU": history})
+    service = InventoryService(client)
+    before = service.calculate_eoq("PEN-BLU", "desk")
+    after = service.calculate_eoq("PEN-BLU", "desk", ["2026-02-14"])
+    assert before["annual_demand"] > after["annual_demand"]
+    assert before["raw_eoq"] > after["raw_eoq"]
+    assert after["excluded_sales_ids"] == ["2026-02-14"]
+
+
+def test_calculate_eoq_model_tool_accepts_only_explicit_exclusion_ids():
+    from inventory_agent.tools import build_model_tools
+
+    tools = {tool.name: tool for tool in build_model_tools(object())}
+    assert len(tools) == 13
+    schema = tools["calculate_eoq"].args_schema.model_json_schema()
+    assert "exclude_sales_ids" in schema["properties"]
+    assert schema["additionalProperties"] is False
+
+
 def test_eoq_displayed_money_uses_two_decimal_places():
     inventory = [{"sku": "PAPER-A4", "on_hand_units": 0, "safety_stock_units": 0,
                   "on_order_units": 0, "cumulative_cap_units": 1200}]

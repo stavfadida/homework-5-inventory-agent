@@ -150,8 +150,10 @@ class InventoryService:
         result = self._demand(sku, exclude_sales_ids=exclude_sales_ids, days=90)
         return {k: _safe_json(v) for k, v in result.items()}
 
-    def calculate_eoq(self, sku: str, supplier_id: str) -> dict[str, Any]:
-        demand = self._demand(sku)
+    def calculate_eoq(
+        self, sku: str, supplier_id: str, exclude_sales_ids: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        demand = self._demand(sku, exclude_sales_ids=exclude_sales_ids)
         option = self._find_option(sku, supplier_id)
         price = money(option["price_breaks"][0]["unit_price"]).quantize(Decimal("0.01"))
         fee = money(option["ordering_fee"]) + money(option["shipping_fee"])
@@ -165,6 +167,7 @@ class InventoryService:
         if money(demand["annual_demand"]) == 0:
             return _safe_json({
                 "sku": sku, "supplier_id": supplier_id, "annual_demand": Decimal("0"),
+                "excluded_sales_ids": list(demand["excluded_sales_ids"]),
                 "ordering_cost_S": ordering_cost.quantize(Decimal("0.01")),
                 "unit_price_for_H": price,
                 "holding_rate": holding_rate,
@@ -193,7 +196,9 @@ class InventoryService:
         best = min(scored, key=lambda x: (x["annual_cost"], x["quantity_units"])) if scored else None
         return _safe_json({
             "sku": sku, "supplier_id": supplier_id,
-            "annual_demand": annual_demand, "ordering_cost_S": ordering_cost.quantize(Decimal("0.01")),
+            "annual_demand": annual_demand,
+            "excluded_sales_ids": list(demand["excluded_sales_ids"]),
+            "ordering_cost_S": ordering_cost.quantize(Decimal("0.01")),
             "unit_price_for_H": price, "holding_rate": holding_rate,
             "annual_holding_cost_H": annual_holding_cost.quantize(Decimal("0.01")),
             "raw_eoq": raw, "rounded_eoq": rounded,
