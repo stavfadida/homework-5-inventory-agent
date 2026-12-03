@@ -4,8 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 from datetime import date
+from decimal import Decimal
 
 import pytest
+from inventory_agent.service import InventoryService
 
 
 def rpc(cur, name, scenario, supplier, key, lines):
@@ -21,6 +23,111 @@ def reset(conn):
         with conn.cursor() as cur:
             cur.execute("set local role service_role")
             cur.execute("select inventory_admin.reset_demo()")
+
+
+class _PostgresRPCResponse:
+    def __init__(self, data):
+        self.data = data
+
+
+class _PostgresRPCRequest:
+    def __init__(self, conn, schema, name, params):
+        self.conn, self.schema, self.name, self.params = conn, schema, name, params
+
+    def execute(self):
+        if self.schema != "inventory_api":
+            raise AssertionError(f"Unexpected RPC schema: {self.schema}")
+        with self.conn.cursor() as cur:
+            if self.name == "read_demo_state":
+                cur.execute("select * from inventory_api.read_demo_state()")
+            elif self.name == "read_sales_history":
+                cur.execute("select * from inventory_api.read_sales_history(%s,%s)",
+                            (self.params["p_sku"], self.params["p_days"]))
+            else:
+                raise AssertionError(f"Unexpected RPC: {self.name}")
+            columns = [column.name for column in cur.description]
+            rows = [dict(zip(columns, row)) for row in cur.fetchall()]
+        return _PostgresRPCResponse(rows)
+
+
+class _PostgresRPCSchema:
+    def __init__(self, conn, schema):
+        self.conn, self.schema = conn, schema
+
+    def rpc(self, name, params=None):
+        return _PostgresRPCRequest(self.conn, self.schema, name, params or {})
+
+
+class _PostgresRPCClient:
+    """Minimal adapter that routes InventoryService reads to real test-DB RPCs."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def schema(self, schema):
+        return _PostgresRPCSchema(self.conn, schema)
+
+
+def test_estimate_demand_march_10_uses_simulated_sales_and_excludes_unmet(stage1_test_db):
+    """Run the real service and RPCs in an isolated DB, then roll back all setup."""
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        conn.execute("begin")
+        with conn.cursor() as cur:
+            cur.execute("set local role service_role")
+            cur.execute("select inventory_admin.reset_demo()")
+            cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-10')")
+            cur.execute("""select units_sold, units_unmet from inventory.sales_history
+                           where sku='PAPER-A4' and sales_date=date '2026-03-09'""")
+            assert cur.fetchone() == (0, 20)
+            cur.execute("""select count(*) from inventory.sales_history
+                           where sku='PAPER-A4'
+                             and sales_date between date '2026-03-02' and date '2026-03-09'
+                             and is_simulated""")
+            assert cur.fetchone()[0] == 8
+
+        client = _PostgresRPCClient(conn)
+        service = InventoryService(client)
+        estimate = service.estimate_demand("PAPER-A4")
+        assert estimate["window_start"] == "2025-12-10"
+        assert estimate["window_end"] == "2026-03-09"
+        assert estimate["days"] == 90
+        assert estimate["observed_days"] == 90
+
+        rpc_rows = client.schema("inventory_api").rpc(
+            "read_sales_history", {"p_sku": "PAPER-A4", "p_days": 90}
+        ).execute().data
+        dates = [row["sales_date"] for row in rpc_rows]
+        assert len(rpc_rows) == 90
+        assert min(dates) == date(2025, 12, 10)
+        assert max(dates) == date(2026, 3, 9)
+        assert date(2026, 3, 10) not in dates
+        assert all("units_unmet" not in row for row in rpc_rows)
+        march_9 = next(row for row in rpc_rows if row["sales_date"] == date(2026, 3, 9))
+        assert march_9["units_sold"] == 0
+
+        # A 90-unit change to a simulated sale changes the real service result
+        # by one daily unit, proving new rows reach the estimate.
+        with conn.cursor() as cur:
+            cur.execute("""update inventory.sales_history
+                           set units_sold=units_sold+90
+                           where sku='PAPER-A4' and sales_date=date '2026-03-02'""")
+        with_simulated_sale = service.estimate_demand("PAPER-A4")
+        assert Decimal(with_simulated_sale["daily_demand"]) == Decimal(estimate["daily_demand"]) + 1
+
+        # Changing only unmet demand in the test transaction has no effect on
+        # estimates because the RPC exposes actual units_sold, not units_unmet.
+        with conn.cursor() as cur:
+            cur.execute("""update inventory.sales_history
+                           set units_unmet=units_unmet+900
+                           where sku='PAPER-A4' and sales_date=date '2026-03-09'""")
+        after_unmet_change = service.estimate_demand("PAPER-A4")
+        assert after_unmet_change["daily_demand"] == with_simulated_sale["daily_demand"]
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 def test_rpc_validation_idempotency_and_rollback(stage1_test_db):

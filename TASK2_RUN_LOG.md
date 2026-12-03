@@ -47,3 +47,21 @@ The existing seed defines PAPER-A4 demand Monday through Sunday as `20, 20, 22, 
 - Simulation state remained March 1, 2026, deadline March 15, 2026, USD, and 20,000. No reset or simulation action was run.
 - No integration suite was run, as explicitly instructed. Sales-generation behavior has not been live-tested in Supabase; only migration registration, schema/functions, and data preservation were verified.
 - The application prompt was saved as `prompts/23.md`.
+
+## Read-only simulation check, March 15–17 (2026-12-04)
+
+- Queried the 12 active products against `sales_history` for March 15, 16, and 17. All 36 product/date combinations have a row and are marked `is_simulated=true`.
+- PAPER-A4 has demand 20 on each day under the retained seed pattern. Actual sales were 0 and unmet demand was 20 on each of March 15, 16, and 17.
+- The other 11 products also have simulated rows on all three days, but their actual sales are 0; unmet demand is recorded (7 on March 15, 21 on March 16, 20 on March 17 under the existing seed formula).
+- Current on-hand stock is 0 for all 12 products, so no other product with available inventory could be used to verify positive post-deadline sales. The rows show the demand pattern continues after March 15, but positive actual sales after that date were not demonstrated because inventory was exhausted.
+- The simulated date is March 18, 2026. No data was changed, the clock was not advanced, and the simulation was not reset.
+- The prompt was saved as `prompts/25.md`.
+
+## Focused estimate-demand regression test (2026-12-04)
+
+- Added one opt-in integration regression in `tests/test_postgres_integration.py`, using the existing `stage1_test_db` fixture. A small test-only adapter routes the real `InventoryService.estimate_demand` calls to the actual `read_demo_state` and `read_sales_history` PostgreSQL functions.
+- The test resets and advances only the isolated fixture database to March 10 inside one transaction, then verifies the 90-row window from December 10 through March 9, exclusion of March 10, inclusion of the eight new March 2–9 sales rows, and the March 9 actual/unmet split (0 sold, 20 unmet). It checks that increasing a simulated actual sale by 90 changes the service estimate by one daily unit, while changing only `units_unmet` leaves the estimate unchanged. All test mutations are rolled back.
+- No business logic or migration was changed, and the active `club-chatbot` project was not accessed for this test.
+- Final `python -m pytest -q`: **58 passed, 8 skipped**. The new regression and the other PostgreSQL integration tests were skipped because `TEST_DATABASE_URL` is unset; the regression has not been executed against PostgreSQL.
+- Regenerated the Colab notebook with the existing builder (54 cells; outputs cleared). Notebook structure/consistency tests passed in the final suite.
+- The prompt was saved as `prompts/26.md`.
