@@ -377,7 +377,7 @@ def run_turn(
     if scenario is not None and scenario not in SCENARIOS:
         raise ValueError(f"scenario must be one of: {', '.join(sorted(SCENARIOS))}")
     updates: list[dict[str, Any]] = []
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": MAX_STEPS}
+    config = turn_config(thread_id)
     messages: list[Any] = []
     if scenario is not None:
         messages.append(SystemMessage(content=(
@@ -407,6 +407,13 @@ def run_turn(
         print("If this occurred during create_purchase_order or send_purchase_order, the operation may have completed. Inspect existing orders with plan_orders before any retry; do not assume the write failed.")
         return updates
     return updates
+
+
+def turn_config(thread_id: str) -> dict[str, Any]:
+    """Build the standard persistent LangGraph config for an existing thread."""
+    if not thread_id or not thread_id.strip():
+        raise ValueError("Supply an explicit unique thread_id.")
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": MAX_STEPS}
 
 
 def create_runtime() -> dict[str, Any]:

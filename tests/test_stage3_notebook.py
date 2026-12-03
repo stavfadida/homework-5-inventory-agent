@@ -19,7 +19,7 @@ def _load_inline_application():
     namespace = module.__dict__
     app_cells = [cell for cell in notebook["cells"]
                  if cell["cell_type"] == "code" and "application_source" in cell["metadata"].get("tags", [])]
-    assert len(app_cells) == 4
+    assert len(app_cells) == 5
     old_path = list(sys.path)
     try:
         sys.path[:] = [entry for entry in sys.path if Path(entry or ".").resolve() != ROOT]
@@ -499,6 +499,33 @@ def test_generated_notebook_matches_builder_output():
     subprocess.run([sys.executable, str(ROOT / "scripts" / "build_stage3_notebook.py")],
                    check=True, cwd=ROOT, capture_output=True, text=True)
     assert NOTEBOOK.read_bytes() == before
+
+
+def test_generated_notebook_contains_gradio_browser_ui_and_operator_only_actions():
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    cells = notebook["cells"]
+    tags = {
+        tag: cell for cell in cells
+        for tag in cell.get("metadata", {}).get("tags", [])
+    }
+    assert "gradio==6.33.0" in "".join(
+        "".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"
+    )
+    assert "gradio_ui_launch" in tags
+    assert "INVENTORY_UI.launch(share=True)" in "".join(tags["gradio_ui_launch"]["source"])
+    assert "inventory_admin.reset_demo()" in "".join(tags["gradio_ui_launch"]["source"])
+    assert "inventory_admin.advance_demo_clock(%s::date)" in "".join(tags["gradio_ui_launch"]["source"])
+    ui_source = "".join(
+        "".join(cell["source"])
+        for cell in cells
+        if "gradio_ui.py" in "".join(cell.get("metadata", {}).get("tags", []))
+    )
+    assert "gr.BrowserState" in ui_source
+    assert "checkpoint_history(graph, thread_id)" in ui_source
+    assert "reset_demo" not in {
+        tool.name for tool in __import__("inventory_agent.tools", fromlist=["build_model_tools"])
+        .build_model_tools(object())
+    }
 
 
 def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():

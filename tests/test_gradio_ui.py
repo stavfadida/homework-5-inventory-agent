@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from inventory_agent import gradio_ui
+from inventory_agent.stage3 import turn_config
+
+
+class Message:
+    def __init__(self, kind, content, tool_calls=None):
+        self.type = kind
+        self.content = content
+        self.tool_calls = tool_calls or []
+
+
+class FakeGraph:
+    def __init__(self):
+        self.messages = []
+        self.configs = []
+
+    def get_state(self, config):
+        self.configs.append(config)
+        return SimpleNamespace(values={"messages": list(self.messages)})
+
+
+class FakeService:
+    def __init__(self):
+        self.state = {
+            "run_id": "run-1", "simulated_date": "2026-03-01", "currency": "USD",
+            "shared_budget": "20000.00", "budget_reserved": "125.50",
+        }
+        self.orders = [{"order_id": "order-1", "status": "draft"}]
+
+    def _get_state(self):
+        return dict(self.state)
+
+    def _rpc(self, name, params):
+        assert name == "read_purchase_orders"
+        assert params == {"p_scenario": "disruption"}
+        return list(self.orders)
+
+
+class FakeComponent:
+    def __init__(self, demo, label=None, **kwargs):
+        self.label = label
+        self.kwargs = kwargs
+        self.events = {}
+        demo.components.append(self)
+
+    def click(self, fn, inputs=None, outputs=None):
+        self.events["click"] = fn
+
+    def submit(self, fn, inputs=None, outputs=None):
+        self.events["submit"] = fn
+
+    def change(self, fn, inputs=None, outputs=None):
+        self.events["change"] = fn
+
+
+class FakeBlocks:
+    def __init__(self, fake_gradio, **kwargs):
+        self.fake_gradio = fake_gradio
+        self.components = []
+        self.load_event = None
+
+    def __enter__(self):
+        self.fake_gradio.current = self
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def load(self, fn, inputs=None, outputs=None):
+        self.load_event = fn
+
+
+class FakeGradio(ModuleType):
+    def __init__(self):
+        super().__init__("gradio")
+        self.current = None
+        self.Blocks = lambda **kwargs: FakeBlocks(self, **kwargs)
+        self.Error = RuntimeError
+        for name in ("Markdown", "Dropdown", "Chatbot", "Textbox", "Button", "JSON", "BrowserState"):
+            if name == "BrowserState":
+                setattr(self, name, lambda value=None, **kwargs: FakeComponent(
+                    self.current, label=None, value=value, **kwargs
+                ))
+            else:
+                setattr(self, name, self._component)
+
+    def _component(self, *args, **kwargs):
+        label = kwargs.pop("label", args[0] if args else None)
+        return FakeComponent(self.current, label=label, **kwargs)
+
+
+def test_turn_config_is_the_persistent_thread_config_used_by_run_turn():
+    assert turn_config("thread-1") == {
+        "configurable": {"thread_id": "thread-1"}, "recursion_limit": 30,
+    }
+    with pytest.raises(ValueError, match="explicit unique thread_id"):
+        turn_config(" ")
+
+
+def test_checkpoint_history_restores_only_user_and_final_assistant_messages():
+    graph = FakeGraph()
+    graph.messages = [
+        Message("system", "scenario context"),
+        Message("human", "Check stock."),
+        Message("ai", "", tool_calls=[{"name": "list_inventory"}]),
+        Message("tool", "inventory result"),
+        Message("ai", [{"type": "text", "text": "Stock is available."}]),
+    ]
+
+    assert gradio_ui.checkpoint_history(graph, "thread-1") == [
+        {"role": "user", "content": "Check stock."},
+        {"role": "assistant", "content": "Stock is available."},
+    ]
+    assert graph.configs == [turn_config("thread-1")]
+
+
+def test_dashboard_reads_current_run_and_remaining_shared_budget():
+    service = FakeService()
+
+    today, budget, orders = gradio_ui.dashboard_snapshot(service, "disruption")
+
+    assert today == "2026-03-01"
+    assert budget == "USD 19,874.50"
+    assert orders == service.orders
+
+
+def test_browser_session_keeps_scenario_threads_and_discards_them_after_demo_reset():
+    first, disruption_id = gradio_ui._session_for_run({}, "run-1", "disruption")
+    same_run, same_id = gradio_ui._session_for_run(first, "run-1", "disruption")
+    other_scenario, other_id = gradio_ui._session_for_run(same_run, "run-1", "budget")
+    reset_run, reset_id = gradio_ui._session_for_run(other_scenario, "run-2", "disruption")
+
+    assert same_id == disruption_id
+    assert other_id != disruption_id
+    assert reset_id not in {disruption_id, other_id}
+    assert reset_run["threads"] == {"disruption": reset_id}
+
+
+def test_gradio_callbacks_use_existing_graph_and_operator_only_controls(monkeypatch):
+    fake_gradio = FakeGradio()
+    monkeypatch.setitem(sys.modules, "gradio", fake_gradio)
+    graph = FakeGraph()
+    service = FakeService()
+    runtime = {"graph": graph, "service": service}
+    calls = []
+
+    def fake_run_turn(existing_graph, prompt, thread_id, *, scenario):
+        assert existing_graph is graph
+        calls.append((prompt, thread_id, scenario))
+        graph.messages.extend([Message("human", prompt), Message("ai", "Agent reply.")])
+        return [{"agent": {"messages": [graph.messages[-1]]}}]
+
+    monkeypatch.setattr(gradio_ui, "run_turn", fake_run_turn)
+
+    def reset_demo(selected):
+        calls.append(("reset", selected))
+        service.state.update(run_id="run-2", simulated_date="2026-03-01", budget_reserved="0")
+        service.orders = []
+
+    def advance_clock(new_date):
+        calls.append(("advance", new_date))
+        service.state["simulated_date"] = new_date
+
+    demo = gradio_ui.build_gradio_ui(runtime, reset_demo=reset_demo, advance_clock=advance_clock)
+    session, selected, history, today, budget, orders, _label = demo.load_event(
+        {"run_id": "", "scenario": "disruption", "threads": {}}
+    )
+    assert selected == "disruption"
+    assert history == []
+    assert today == "2026-03-01"
+    assert budget == "USD 19,874.50"
+    assert orders == service.orders
+
+    components = {component.label: component for component in demo.components if component.label}
+    chat_history, cleared_message, session, today, budget, orders, _label = components["Send"].events[
+        "click"
+    ]("Check the paper stock.", "disruption", session)
+    assert calls[0][0] == "Check the paper stock."
+    assert calls[0][2] == "disruption"
+    assert graph.configs[-1]["configurable"]["thread_id"] == calls[0][1]
+    assert chat_history[-1] == {"role": "assistant", "content": "Agent reply."}
+    assert cleared_message == ""
+
+    restored_session, restored_scenario, restored_history, *_ = demo.load_event(session)
+    assert restored_scenario == "disruption"
+    assert restored_session["threads"]["disruption"] == calls[0][1]
+    assert restored_history == chat_history
+
+    session, cleared_history, today, budget, orders, _label = components[
+        "Reset selected scenario"
+    ].events["click"]("disruption", restored_session)
+    assert calls[-1] == ("reset", "disruption")
+    assert cleared_history == []
+    assert today == "2026-03-01"
+    assert budget == "USD 20,000.00"
+    assert orders == []
+    assert session["run_id"] == "run-2"
+    assert session["threads"]["disruption"] != calls[0][1]
+
+    session, _history, today, budget, orders, _label = components["Advance clock"].events["click"](
+        "2026-03-04", "disruption", session
+    )
+    assert calls[-1] == ("advance", "2026-03-04")
+    assert today == "2026-03-04"
+    assert budget == "USD 20,000.00"
+    assert orders == []

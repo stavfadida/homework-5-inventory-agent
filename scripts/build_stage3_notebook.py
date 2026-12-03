@@ -14,6 +14,7 @@ SOURCES = [
     ("service.py — Supabase RPC service", ROOT / "inventory_agent" / "service.py"),
     ("tools.py — exactly 13 model tools", ROOT / "inventory_agent" / "tools.py"),
     ("stage3.py — LangGraph runtime", ROOT / "inventory_agent" / "stage3.py"),
+    ("gradio_ui.py — browser interface", ROOT / "inventory_agent" / "gradio_ui.py"),
 ]
 
 
@@ -290,6 +291,28 @@ def _operator_connection():
 
 import uuid
 """, tags=["operator_utility"]),
+        markdown_cell("""## Assignment 6 — Gradio browser interface
+
+Run the setup cell first. Then run the next cell to launch the browser UI. The browser stores scenario thread IDs locally; conversation messages are restored from the existing PostgreSQL checkpointer. Reset and clock controls call the existing operator-only database functions and are not model tools. The reset function resets the shared demo run, as in the existing notebook controls."""),
+        code_cell("""def _gradio_reset_demo(_scenario):
+    with _operator_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("select inventory_admin.reset_demo()")
+            return cursor.fetchone()[0]
+
+def _gradio_advance_clock(new_date):
+    with _operator_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("select inventory_admin.advance_demo_clock(%s::date)", (new_date,))
+            return cursor.fetchone()[0]
+
+INVENTORY_UI = build_gradio_ui(
+    RUNTIME,
+    reset_demo=_gradio_reset_demo,
+    advance_clock=_gradio_advance_clock,
+)
+INVENTORY_UI.launch(share=True)
+""", tags=["gradio_ui_launch"]),
         markdown_cell("""### Reset demo fixtures (operator action)
 
 Reset only this demo after deliberately setting the confirmation flag. A reset changes `run_id`; this cell assigns fresh thread IDs so a reset scenario does not resume an old conversation."""),
