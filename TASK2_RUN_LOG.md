@@ -28,3 +28,22 @@ The existing seed defines PAPER-A4 demand Monday through Sunday as `20, 20, 22, 
 - `python -m pytest -q`: **58 passed, 7 skipped**. The skipped tests are PostgreSQL integration tests because `TEST_DATABASE_URL` is unset. Their SQL and behavior have not been executed against PostgreSQL in this environment.
 - Regenerated `notebooks/stage3_inventory_agent.ipynb` with `scripts/build_stage3_notebook.py` (54 cells; outputs cleared). The notebook consistency/structure tests passed in the final test run.
 - Notebook and SQL migration were not run in Colab or against Supabase. A local disposable PostgreSQL/Supabase test database is still required to validate the migration and execute the integration tests.
+
+## Local PostgreSQL preflight (2026-12-03)
+
+- Checked for `psql`, `pg_isready`, `postgres`, `initdb`, `pg_ctl`, Docker, and Podman; none are available on PATH. No PostgreSQL Windows service was found, and `TEST_DATABASE_URL` is unset.
+- Therefore no isolated local PostgreSQL database is available to this session. The project database `club-chatbot` was not used for integration tests, no software or infrastructure was installed or created, and no database was changed.
+- The earlier test result remains **58 passed, 7 skipped**; all seven PostgreSQL integration tests were skipped because `TEST_DATABASE_URL` is unset. Migration execution and the database-backed Task 2 success criteria remain unverified locally.
+- The preflight prompt was saved as `prompts/22.md`.
+
+## Supabase migration application and postflight (2026-12-03)
+
+- Before applying, confirmed the target migration was absent from the existing `club-chatbot` history, the four prior migrations were present, `sales_history` still had its original four columns and `(sku, sales_date)` primary key, and simulation state remained March 1, 2026 / March 15, 2026 / USD 20,000.
+- Applied only `20261203203611_task2_sales_continue_over_time.sql` through the Supabase migration operation. The operation returned success. Supabase recorded the migration as `task2_sales_continue_over_time` with remote history version `20261203211506`.
+- Version note: the remote history version (`20261203211506`) differs from the timestamp in the committed local filename (`20261203203611`). The SQL applied was read from that exact local file. This naming/history discrepancy is recorded for follow-up; no migration file or code was changed after application.
+- Postflight found the three new columns `simulated_units_sold`, `units_unmet`, and `is_simulated`; the `sales_history` primary key remains `(sku, sales_date)`. Function-definition hashes changed for `read_sales_history`, `advance_demo_clock`, and `reset_demo`; `receive_due_orders` remained unchanged, as expected.
+- All 2,160 sales rows remain. The preflight and postflight MD5 over ordered `(sku, sales_date, units_sold, annotation)` values matched: `13f0345c75536cd5a5c5ce86c5a552e6`. The original date range, 12 March 1 rows, and absence of post-seed rows also remained unchanged.
+- Checkpoint preservation was verified using row counts and aggregate content hashes for each checkpoint table; no checkpoint payloads were returned to the client. `inventory_checkpoints` remained at 321 checkpoints, 321 blobs, and 560 writes; legacy `public` checkpoint tables remained at 75 checkpoints, 75 blobs, and 100 writes. Hashes matched preflight exactly, and no checkpoint rows were changed.
+- Simulation state remained March 1, 2026, deadline March 15, 2026, USD, and 20,000. No reset or simulation action was run.
+- No integration suite was run, as explicitly instructed. Sales-generation behavior has not been live-tested in Supabase; only migration registration, schema/functions, and data preservation were verified.
+- The application prompt was saved as `prompts/23.md`.
