@@ -36,8 +36,11 @@ def code_cell(source: str, *, tags: list[str] | None = None) -> dict:
     }
 
 
-def markdown_cell(source: str) -> dict:
-    return {"cell_type": "markdown", "metadata": {}, "source": source.splitlines(keepends=True)}
+def markdown_cell(source: str, *, tags: list[str] | None = None) -> dict:
+    return {
+        "cell_type": "markdown", "metadata": {"tags": tags} if tags else {},
+        "source": source.splitlines(keepends=True),
+    }
 
 
 def main() -> None:
@@ -293,7 +296,9 @@ import uuid
 """, tags=["operator_utility"]),
         markdown_cell("""## Assignment 6 — Gradio browser interface
 
-Run the setup cell first. Then run the next cell to launch the browser UI. The browser stores scenario thread IDs locally; conversation messages are restored from the existing PostgreSQL checkpointer. Reset and clock controls call the existing operator-only database functions and are not model tools. The reset function resets the shared demo run, as in the existing notebook controls."""),
+The browser stores scenario thread IDs locally; conversation messages are restored from the existing PostgreSQL checkpointer. Reset and clock controls call the existing operator-only database functions and are not model tools. The reset function resets the shared demo run, as in the existing notebook controls.
+
+Run the next cell to launch the interface. **Stop notebook execution after that cell**; use the browser interface for the live assignment-6 checks. The demonstration and acceptance-check cells below are optional, separate manual runs and are not part of startup.""", tags=["gradio_ui_heading"]),
         code_cell("""def _gradio_reset_demo(_scenario):
     with _operator_connection() as connection:
         with connection.cursor() as cursor:
@@ -337,21 +342,11 @@ Read back scenario orders through the approved read RPC after a run. This cell d
 OUTCOME_ORDERS = SERVICE._rpc("read_purchase_orders", {"p_scenario": CHECK_SCENARIO})
 print(_jsonable(OUTCOME_ORDERS))
 """, tags=["outcome_check"]),
-        markdown_cell("""### Advance simulated clock (operator action)
-
-Clock advancement is separate from receipt processing. For the West disruption order (three-day lead from March 1), use March 4 or later. After advancing, run the separate receipt cell. The cell snapshots stock before and after receipt."""),
-        code_cell("""NEW_SIMULATED_DATE = "2026-03-04"  # Edit deliberately; the database rejects moving backwards.
-STOCK_BEFORE_RECEIPT = SERVICE.list_inventory()
-with _operator_connection() as connection:
-    with connection.cursor() as cursor:
-        cursor.execute("select inventory_admin.advance_demo_clock(%s::date)", (NEW_SIMULATED_DATE,))
-        ADVANCED_DATE = cursor.fetchone()[0]
-print("Simulated date:", ADVANCED_DATE)
-""", tags=["operator_clock"]),
         markdown_cell("""### Receive due simulated orders (operator action)
 
-Run after the explicit clock-advancement cell. Receipt is idempotent and only handles orders due by the simulated date."""),
-        code_cell("""with _operator_connection() as connection:
+Advance the simulated clock with the Gradio control, then run this receipt cell. Receipt is idempotent and only handles orders due by the simulated date. The cell snapshots current stock immediately before receipt."""),
+        code_cell("""STOCK_BEFORE_RECEIPT = SERVICE.list_inventory()
+with _operator_connection() as connection:
     with connection.cursor() as cursor:
         cursor.execute("select inventory_admin.receive_due_orders()")
         RECEIPT_RESULT = cursor.fetchone()[0]
@@ -416,19 +411,25 @@ print("Checkpoint connection pool closed.")
         index for index, cell in enumerate(cells)
         if "scenario_setup" in cell.get("metadata", {}).get("tags", [])
     )
-    ui_cells = [
+    utility_cell = next(
         cell for cell in cells
-        if {"operator_utility", "gradio_ui_launch"}.intersection(
-            cell.get("metadata", {}).get("tags", [])
-        )
-    ]
+        if "operator_utility" in cell.get("metadata", {}).get("tags", [])
+    )
+    heading_cell = next(
+        cell for cell in cells
+        if "gradio_ui_heading" in cell.get("metadata", {}).get("tags", [])
+    )
+    launch_cell = next(
+        cell for cell in cells
+        if "gradio_ui_launch" in cell.get("metadata", {}).get("tags", [])
+    )
     cells = [
         cell for cell in cells
-        if not {"operator_utility", "gradio_ui_launch"}.intersection(
+        if not {"operator_utility", "gradio_ui_heading", "gradio_ui_launch"}.intersection(
             cell.get("metadata", {}).get("tags", [])
         )
     ]
-    cells[setup_index + 1:setup_index + 1] = ui_cells
+    cells[setup_index + 1:setup_index + 1] = [utility_cell, heading_cell, launch_cell]
 
     notebook = {
         "cells": cells,

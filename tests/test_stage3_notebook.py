@@ -59,6 +59,15 @@ def test_generated_notebook_reaches_gradio_before_manual_scenario_demos():
     }
     assert positions["setup"] < positions["runtime_setup"] < positions["scenario_setup"]
     assert positions["scenario_setup"] < positions["operator_utility"] < positions["gradio_ui_launch"]
+    heading_index = next(
+        index for index, cell in enumerate(notebook["cells"])
+        if "gradio_ui_heading" in cell.get("metadata", {}).get("tags", [])
+    )
+    launch_index = next(index for index, tags in tagged_cells if "gradio_ui_launch" in tags)
+    assert heading_index + 1 == launch_index
+    assert "Stop notebook execution after that cell" in "".join(
+        notebook["cells"][heading_index]["source"]
+    )
     assert all("application_source" in tags for index, tags in tagged_cells
                if positions["setup"] < index < positions["runtime_setup"])
 
@@ -75,6 +84,14 @@ def test_generated_notebook_reaches_gradio_before_manual_scenario_demos():
         "stage4_budget_check", "stage4_injection_check", "checkpoint_reconnect",
         "operator_receipt",
     ))
+    receipt_source = "".join(next(
+        cell["source"] for cell in notebook["cells"]
+        if "operator_receipt" in cell.get("metadata", {}).get("tags", [])
+    ))
+    assert receipt_source.index("STOCK_BEFORE_RECEIPT = SERVICE.list_inventory()") < receipt_source.index(
+        "inventory_admin.receive_due_orders()"
+    )
+    assert "STOCK_AFTER_RECEIPT = SERVICE.list_inventory()" in receipt_source
 
 
 def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
