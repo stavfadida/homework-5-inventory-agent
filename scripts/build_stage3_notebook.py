@@ -45,7 +45,7 @@ def main() -> None:
     pinned = project["project"]["optional-dependencies"]["stage3"]
     package_list = " ".join(pinned)
     cells: list[dict] = [
-        markdown_cell("""# Homework 5 Stages 3–4 — explicit inventory agent scenarios
+        markdown_cell("""# Homework 6 — Extending the Inventory Agent
 
 This notebook is self-contained: application code is embedded below and generated from the maintained repository sources. Add the five required values under **Colab → Secrets** before setup. The model is selected only by `OPENAI_MODEL`.
 
@@ -402,6 +402,34 @@ Run this only after all graph turns and checkpoint checks are finished."""),
 print("Checkpoint connection pool closed.")
 """, tags=["close_connections"]),
     ])
+
+    # The browser interface replaces the earlier generic manual turn, follow-up,
+    # reset, and clock controls. Keep the scenario demonstrations and their
+    # acceptance/read-back checks after the interface so they remain available
+    # for later assignment tasks without running before the UI is launched.
+    removed_tags = {"scenario_run", "follow_up", "operator_reset", "operator_clock"}
+    cells = [
+        cell for cell in cells
+        if not removed_tags.intersection(cell.get("metadata", {}).get("tags", []))
+    ]
+    setup_index = next(
+        index for index, cell in enumerate(cells)
+        if "scenario_setup" in cell.get("metadata", {}).get("tags", [])
+    )
+    ui_cells = [
+        cell for cell in cells
+        if {"operator_utility", "gradio_ui_launch"}.intersection(
+            cell.get("metadata", {}).get("tags", [])
+        )
+    ]
+    cells = [
+        cell for cell in cells
+        if not {"operator_utility", "gradio_ui_launch"}.intersection(
+            cell.get("metadata", {}).get("tags", [])
+        )
+    ]
+    cells[setup_index + 1:setup_index + 1] = ui_cells
+
     notebook = {
         "cells": cells,
         "metadata": {

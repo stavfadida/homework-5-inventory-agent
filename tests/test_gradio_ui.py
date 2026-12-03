@@ -211,3 +211,21 @@ def test_gradio_callbacks_use_existing_graph_and_operator_only_controls(monkeypa
     assert today == "2026-03-04"
     assert budget == "USD 20,000.00"
     assert orders == []
+
+
+def test_gradio_633_builds_the_ui_with_real_components():
+    gradio = pytest.importorskip("gradio")
+    from importlib.metadata import version
+
+    assert version("gradio") == "6.33.0"
+    demo = gradio_ui.build_gradio_ui(
+        {"graph": object(), "service": object()},
+        reset_demo=lambda _scenario: None,
+        advance_clock=lambda _date: None,
+    )
+
+    assert isinstance(demo, gradio.Blocks)
+    assert demo.title == "Inventory Agent"
+    components = demo.get_config_file()["components"]
+    component_types = {component["type"] for component in components}
+    assert {"browserstate", "chatbot", "dropdown", "textbox", "button", "json"} <= component_types

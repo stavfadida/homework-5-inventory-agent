@@ -46,6 +46,37 @@ def test_generated_notebook_is_valid_and_has_no_outputs_or_local_imports():
             compile(python_source, f"notebook-cell-{index}", "exec")
 
 
+def test_generated_notebook_reaches_gradio_before_manual_scenario_demos():
+    notebook, _ = _load_inline_application()
+    tagged_cells = [
+        (index, set(cell.get("metadata", {}).get("tags", [])))
+        for index, cell in enumerate(notebook["cells"])
+        if cell["cell_type"] == "code"
+    ]
+    positions = {
+        tag: next(index for index, tags in tagged_cells if tag in tags)
+        for tag in ("setup", "runtime_setup", "scenario_setup", "operator_utility", "gradio_ui_launch")
+    }
+    assert positions["setup"] < positions["runtime_setup"] < positions["scenario_setup"]
+    assert positions["scenario_setup"] < positions["operator_utility"] < positions["gradio_ui_launch"]
+    assert all("application_source" in tags for index, tags in tagged_cells
+               if positions["setup"] < index < positions["runtime_setup"])
+
+    removed_manual_tags = {"scenario_run", "follow_up", "operator_reset", "operator_clock"}
+    assert all(not removed_manual_tags.intersection(tags) for _, tags in tagged_cells)
+    assert all(positions["gradio_ui_launch"] < next(
+        index for index, tags in tagged_cells if tag in tags
+    ) for tag in (
+        "stage4_disruption_run", "stage4_anomaly_run", "stage4_consolidation_run",
+        "stage4_budget_run", "stage4_injection_run", "acceptance_checks",
+    ))
+    assert all(any(tag in tags for _, tags in tagged_cells) for tag in (
+        "stage4_disruption_check", "stage4_anomaly_check", "stage4_consolidation_check",
+        "stage4_budget_check", "stage4_injection_check", "checkpoint_reconnect",
+        "operator_receipt",
+    ))
+
+
 def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     from langchain_core.messages import SystemMessage
 

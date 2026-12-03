@@ -155,7 +155,7 @@ def build_gradio_ui(
         scenario = gr.Dropdown(
             choices=scenario_choices, value=default_scenario, label="Scenario", interactive=True,
         )
-        chatbot = gr.Chatbot(label="Conversation", type="messages", height=420)
+        chatbot = gr.Chatbot(label="Conversation", height=420)
         message = gr.Textbox(label="Message", placeholder="Enter a message for the inventory agent", lines=2)
         send = gr.Button("Send", variant="primary")
         thread_label = gr.Markdown()
