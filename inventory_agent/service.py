@@ -6,7 +6,7 @@ import json
 import os
 import re
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Mapping, Sequence
 
@@ -141,7 +141,9 @@ class InventoryService:
         self, sku: str, *, exclude_sales_ids: Sequence[str] = (), days: int = 90
     ) -> dict[str, Any]:
         state = self._get_state()
-        end = date.fromisoformat(str(state["simulated_date"])[:10])
+        # The simulated date is today before today's sales; estimate from the
+        # last fully completed day instead.
+        end = date.fromisoformat(str(state["simulated_date"])[:10]) - timedelta(days=1)
         rows = self.get_sales_history(sku, days)
         return average_daily_demand(rows, end_date=end, days=days,
                                     exclude_sales_ids=exclude_sales_ids)

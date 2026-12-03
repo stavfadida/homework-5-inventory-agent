@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import time
+from datetime import date
 
 import pytest
 
@@ -77,7 +78,7 @@ def test_rpc_validation_idempotency_and_rollback(stage1_test_db):
         conn.close()
 
 
-def test_send_is_idempotent_and_receipt_is_due_only(stage1_test_db):
+def test_send_is_idempotent_and_due_order_is_received_on_clock_advance(stage1_test_db):
     import psycopg
 
     conn = psycopg.connect(stage1_test_db)
@@ -99,12 +100,113 @@ def test_send_is_idempotent_and_receipt_is_due_only(stage1_test_db):
                 cur.execute("select inventory_admin.receive_due_orders()")
                 assert cur.fetchone()[0]["received_count"] == 0
                 cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-04')")
-                cur.execute("select inventory_admin.receive_due_orders()")
-                assert cur.fetchone()[0]["received_count"] == 1
+                cur.execute("select status, received_on from inventory.purchase_orders where order_id=%s", (oid,))
+                assert cur.fetchone() == ("received", date(2026, 3, 4))
                 cur.execute("select inventory_admin.receive_due_orders()")
                 assert cur.fetchone()[0]["received_count"] == 0
         finally:
             conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_clock_advance_records_seed_pattern_without_overwriting_seed_row(stage1_test_db):
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        reset(conn)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("select units_sold from inventory.sales_history where sku='PAPER-A4' and sales_date='2026-03-01'")
+                seeded = cur.fetchone()[0]
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-08')")
+                cur.execute("""select sales_date, coalesce(simulated_units_sold, units_sold), units_unmet
+                               from inventory.sales_history where sku='PAPER-A4'
+                               and sales_date between '2026-03-01' and '2026-03-07' order by sales_date""")
+                rows = cur.fetchall()
+                assert [r[1] for r in rows] == [20, 20, 20, 22, 20, 20, 18]
+                assert sum(r[1] for r in rows) == 140
+                assert all(r[2] == 0 for r in rows)
+                assert rows[0][1] == seeded
+                cur.execute("select on_hand_units from inventory.stock where sku='PAPER-A4'")
+                assert cur.fetchone()[0] == 20
+                cur.execute("select count(*) from inventory.sales_history where sales_date between '2026-03-01' and '2026-03-07'")
+                assert cur.fetchone()[0] == 12 * 7
+    finally:
+        conn.close()
+
+
+def test_stockout_records_unmet_demand_without_negative_inventory(stage1_test_db):
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        reset(conn)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-08')")
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-10')")
+                cur.execute("select units_sold, units_unmet from inventory.sales_history where sku='PAPER-A4' and sales_date='2026-03-08'")
+                assert cur.fetchone() == (20, 0)
+                cur.execute("select units_sold, units_unmet from inventory.sales_history where sku='PAPER-A4' and sales_date='2026-03-09'")
+                assert cur.fetchone() == (0, 20)
+                cur.execute("select on_hand_units from inventory.stock where sku='PAPER-A4'")
+                assert cur.fetchone()[0] == 0
+                cur.execute("select min(on_hand_units) from inventory.stock")
+                assert cur.fetchone()[0] >= 0
+    finally:
+        conn.close()
+
+
+def test_due_delivery_is_received_before_same_day_sales(stage1_test_db):
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        reset(conn)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("update inventory.stock set on_hand_units=75 where sku='PAPER-A4'")
+                order = rpc(cur, "create_order_draft", "disruption", "west", "same-day-delivery",
+                            [{"sku": "PAPER-A4", "quantity_units": 30}])
+                cur.execute("select inventory_api.send_simulated_order(%s)", (order["order_id"],))
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-04')")
+                cur.execute("select on_hand_units from inventory.stock where sku='PAPER-A4'")
+                assert cur.fetchone()[0] == 45
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-05')")
+                cur.execute("select units_sold, units_unmet from inventory.sales_history where sku='PAPER-A4' and sales_date='2026-03-04'")
+                assert cur.fetchone() == (22, 0)
+                cur.execute("select on_hand_units from inventory.stock where sku='PAPER-A4'")
+                assert cur.fetchone()[0] == 23
+    finally:
+        conn.close()
+
+
+def test_sales_continue_past_deadline_and_demand_window_uses_completed_days(stage1_test_db):
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        reset(conn)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-18')")
+                cur.execute("select simulated_date, deadline from inventory.demo_state where singleton")
+                assert cur.fetchone() == (date(2026, 3, 18), date(2026, 3, 15))
+                cur.execute("select count(*) from inventory.sales_history where sku='PAPER-A4' and sales_date between '2026-03-16' and '2026-03-17'")
+                assert cur.fetchone()[0] == 2
+        reset(conn)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-10')")
+                cur.execute("select min(sales_date), max(sales_date), count(*) from inventory_api.read_sales_history('PAPER-A4', 90)")
+                assert cur.fetchone() == (date(2025, 12, 10), date(2026, 3, 9), 90)
     finally:
         conn.close()
 

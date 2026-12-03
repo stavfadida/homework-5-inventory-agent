@@ -344,7 +344,7 @@ print(_jsonable(OUTCOME_ORDERS))
 """, tags=["outcome_check"]),
         markdown_cell("""### Receive due simulated orders (operator action)
 
-Advance the simulated clock with the Gradio control, then run this receipt cell. Receipt is idempotent and only handles orders due by the simulated date. The cell snapshots current stock immediately before receipt."""),
+Clock advancement processes each elapsed day: due orders are received before that day's sales, and the target date's due orders are received before its sales begin. This cell is an optional operator-only, idempotent check for any remaining due orders; normal clock advancement already receives orders due by the displayed simulated date. The cell snapshots stock before checking."""),
         code_cell("""STOCK_BEFORE_RECEIPT = SERVICE.list_inventory()
 with _operator_connection() as connection:
     with connection.cursor() as cursor:

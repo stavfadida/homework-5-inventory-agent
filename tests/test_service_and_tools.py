@@ -7,9 +7,26 @@ from inventory_agent.tools import build_model_tools
 
 
 def rows_for_daily(sku, units):
-    today = date(2026, 3, 1)
-    return [{"sku": sku, "sales_date": (today - timedelta(days=i)).isoformat(),
+    last_complete_day = date(2026, 2, 28)
+    return [{"sku": sku, "sales_date": (last_complete_day - timedelta(days=i)).isoformat(),
              "units_sold": units, "annotation": None} for i in reversed(range(90))]
+
+
+def test_estimate_demand_uses_90_completed_days_before_simulated_date():
+    history = [
+        {"sku": "PAPER-A4", "sales_date": (date(2025, 12, 9)).isoformat(),
+         "units_sold": 500, "annotation": None},
+        *[{"sku": "PAPER-A4", "sales_date": (date(2025, 12, 10) + timedelta(days=i)).isoformat(),
+           "units_sold": 1, "annotation": None} for i in range(90)],
+        {"sku": "PAPER-A4", "sales_date": "2026-03-10", "units_sold": 900, "annotation": None},
+    ]
+    client = FakeSupabase([], {}, {}, {"simulated_date": "2026-03-10"}, {"PAPER-A4": history})
+    estimate = InventoryService(client).estimate_demand("PAPER-A4")
+    assert estimate["days"] == 90
+    assert estimate["observed_days"] == 90
+    assert estimate["window_start"] == "2025-12-10"
+    assert estimate["window_end"] == "2026-03-09"
+    assert estimate["daily_demand"] == "1"
 
 
 class FakeResponse:
