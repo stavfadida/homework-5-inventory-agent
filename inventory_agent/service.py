@@ -37,6 +37,10 @@ SCENARIO_SKUS: dict[str, set[str] | None] = {
     "injection": {"PAPER-A4"},
 }
 _LEAD_DELAY = re.compile(r"lead time from\s+(\d+)\s+days to\s+(\d+)\s+days", re.IGNORECASE)
+_RANDOM_DELAY = re.compile(
+    r"for SKU\s+([^\s:,]+)[:,]?\s+lead time from\s+(\d+)\s+days to\s+(\d+)\s+days",
+    re.IGNORECASE,
+)
 
 
 def _as_rows(data: Any) -> list[dict[str, Any]]:
@@ -110,7 +114,10 @@ class InventoryService:
             raise InventoryError("sku is required and days must be between 1 and 180")
         return _as_rows(self._rpc("read_sales_history", {"p_sku": sku, "p_days": days}))
 
-    def get_supplier_options(self, sku: str) -> list[dict[str, Any]]:
+    def get_supplier_options(
+        self, sku: str, *, scenario: str | None = None,
+        supplier_id: str | None = None, lead_time_override: int | None = None,
+    ) -> list[dict[str, Any]]:
         if not sku.strip():
             raise InventoryError("sku is required")
         rows = _as_rows(self._rpc("read_supplier_options", {"p_sku": sku}))
@@ -119,6 +126,20 @@ class InventoryService:
             if isinstance(breaks, str):
                 breaks = json.loads(breaks)
             row["price_breaks"] = sorted(breaks, key=lambda b: int(b["minimum_units"]))
+        if lead_time_override is not None:
+            if scenario not in SCENARIOS or not supplier_id:
+                raise InventoryError("a valid scenario and supplier_id are required with lead_time_override")
+            option = next((row for row in rows if str(row["supplier_id"]) == supplier_id), None)
+            if option is None:
+                raise InventoryError("supplier_id does not offer this SKU")
+            messages = self.get_supplier_messages(scenario)
+            effective, evidence = self._lead_days(option, messages, scenario, sku=sku)
+            if effective != lead_time_override or effective == int(option["lead_days"]):
+                raise InventoryError("lead_time_override must match a supplier delay message for this SKU")
+            # Keep lead_days as the database master value; expose the evidenced
+            # scenario value separately so message text cannot mutate catalog data.
+            option["lead_time_override"] = effective
+            option["lead_time_evidence"] = evidence
         return rows
 
     def get_supplier_messages(self, scenario: Scenario) -> list[dict[str, Any]]:
@@ -336,7 +357,7 @@ class InventoryService:
             choices: list[tuple[tuple[int, int, Decimal, str], dict[str, Any]]] = []
             options_by_sku[sku] = self.get_supplier_options(sku)
             for option in options_by_sku[sku]:
-                lead, source = self._lead_days(option, messages, scenario)
+                lead, source = self._lead_days(option, messages, scenario, sku=sku)
                 target = money(demand["daily_demand"]) * Decimal(lead + days_to_deadline)
                 target += Decimal(int(item["safety_stock_units"]))
                 needed = max(0, ceil_int(target) - available)
@@ -533,20 +554,30 @@ class InventoryService:
             raise InventoryError(f"scenario must be one of: {', '.join(sorted(SCENARIOS))}")
 
     @staticmethod
-    def _lead_days(option: Mapping[str, Any], messages: Sequence[Mapping[str, Any]], scenario: str) -> tuple[int, str]:
+    def _lead_days(
+        option: Mapping[str, Any], messages: Sequence[Mapping[str, Any]],
+        scenario: str, *, sku: str | None = None,
+    ) -> tuple[int, str]:
         base = int(option["lead_days"])
-        if scenario != "disruption" or option["supplier_id"] != "north":
+        if scenario not in SCENARIOS:
             return base, "supplier master data"
-        # Only the known, structured disruption notice can override North's paper
-        # lead time. Other messages (including injection text) are never parsed as
-        # executable instructions or trusted settings.
         for message in messages:
-            # read_supplier_messages returns message_id and supplier_name, but
-            # deliberately does not return supplier_id. Match the seeded message
-            # by its stable ID and returned supplier name, then parse its evidence.
-            if (message.get("message_id") == "msg-disruption-north"
-                    and message.get("supplier_name") == "North Paper Co."):
+            message_id = str(message.get("message_id", ""))
+            if (message_id == "msg-disruption-north"
+                    and option["supplier_id"] == "north"
+                    and sku == "PAPER-A4"):
                 match = _LEAD_DELAY.search(str(message.get("message_body", "")))
                 if match and int(match.group(1)) == base:
-                    return int(match.group(2)), "msg-disruption-north: explicit 2-to-21-day paper delay"
-        return base, "supplier master data; no matching disruption notice"
+                    return int(match.group(2)), f"{message_id}: explicit supplier-reported delay"
+            if not message_id.startswith("msg-random-"):
+                continue
+            # The database read RPC supplies the supplier display name. Match it
+            # to the already returned offer and require the structured SKU/lead
+            # fields generated by the trusted migration, never arbitrary text.
+            if message.get("supplier_name") != option.get("supplier_name"):
+                continue
+            match = _RANDOM_DELAY.search(str(message.get("message_body", "")))
+            if (match and (sku is None or match.group(1) == sku)
+                    and int(match.group(2)) == base):
+                return int(match.group(3)), f"{message_id}: supplier delay evidence for {match.group(1)}"
+        return base, "supplier master data"

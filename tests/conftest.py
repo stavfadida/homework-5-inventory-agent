@@ -23,6 +23,7 @@ def stage1_test_db():
         root / "supabase/migrations/20261129223538_stage1_inventory_checkpoints_3_2_1_preserve_hw4.sql",
         root / "supabase/migrations/20261129224356_stage1_inventory_orders_and_controls.sql",
         root / "supabase/migrations/20261203203611_task2_sales_continue_over_time.sql",
+        root / "supabase/migrations/20261204100000_task3_random_supplier_messages.sql",
     ]
     conn = psycopg.connect(uri, autocommit=True)
     try:

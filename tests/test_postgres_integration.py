@@ -373,3 +373,67 @@ def test_concurrent_drafts_serialize_shared_budget(stage1_test_db):
             reset(cleanup)
         finally:
             cleanup.close()
+
+
+def test_clock_supplier_messages_are_seeded_scoped_and_leave_master_data_unchanged(stage1_test_db):
+    """Exercise the actual migration trigger and RPC in the isolated database."""
+    import psycopg
+
+    with psycopg.connect(stage1_test_db) as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("set local role service_role")
+                cur.execute("select inventory_admin.reset_demo()")
+                cur.execute("""select supplier_id, supplier_name, minimum_merchandise,
+                                      ordering_fee, shipping_fee, free_shipping_threshold
+                               from inventory.suppliers order by supplier_id""")
+                supplier_master_before = cur.fetchall()
+                cur.execute("""select supplier_id, sku, lead_days from inventory.supplier_products
+                               order by supplier_id, sku""")
+                offers_before = cur.fetchall()
+                cur.execute("""select supplier_id, sku, minimum_units, unit_price
+                               from inventory.price_breaks order by supplier_id, sku, minimum_units""")
+                prices_before = cur.fetchall()
+
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-10')")
+                cur.execute("""select m.message_id, m.scenario, m.supplier_id, m.received_on,
+                                      m.message_body, s.supplier_name
+                               from inventory.supplier_messages m
+                               join inventory.suppliers s using (supplier_id)
+                               where m.message_id like 'msg-random-%'
+                               order by m.received_on, m.message_id""")
+                first_run = cur.fetchall()
+                assert first_run
+                assert all(date(2026, 3, 1) <= row[3] <= date(2026, 3, 10) for row in first_run)
+                assert all(row[2] in {offer[0] for offer in offers_before} for row in first_run)
+                assert {row[1] for row in first_run} >= {"disruption", "budget", "consolidation"}
+
+                # Every scenario read exposes clock-generated notices while static
+                # fixture messages remain scoped to their original scenario.
+                cur.execute("select * from inventory_api.read_supplier_messages('injection')")
+                injection_view = cur.fetchall()
+                assert len([row for row in injection_view if row[0].startswith("msg-random-")]) == len(first_run)
+                assert any(row[0] == "msg-injection-north" for row in injection_view)
+
+                cur.execute("select inventory_admin.reset_demo()")
+                cur.execute("select count(*) from inventory.supplier_messages where message_id like 'msg-random-%'")
+                assert cur.fetchone()[0] == 0
+                cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-10')")
+                cur.execute("""select m.message_id, m.scenario, m.supplier_id, m.received_on,
+                                      m.message_body, s.supplier_name
+                               from inventory.supplier_messages m
+                               join inventory.suppliers s using (supplier_id)
+                               where m.message_id like 'msg-random-%'
+                               order by m.received_on, m.message_id""")
+                assert cur.fetchall() == first_run
+
+                cur.execute("""select supplier_id, supplier_name, minimum_merchandise,
+                                      ordering_fee, shipping_fee, free_shipping_threshold
+                               from inventory.suppliers order by supplier_id""")
+                assert cur.fetchall() == supplier_master_before
+                cur.execute("""select supplier_id, sku, lead_days from inventory.supplier_products
+                               order by supplier_id, sku""")
+                assert cur.fetchall() == offers_before
+                cur.execute("""select supplier_id, sku, minimum_units, unit_price
+                               from inventory.price_breaks order by supplier_id, sku, minimum_units""")
+                assert cur.fetchall() == prices_before

@@ -1,5 +1,11 @@
 # Homework 5 — Stage 4 scenario runbook
 
+## Assignment 6 — Task 3 supplier-message seed
+
+Task 3 creates deterministic supplier notices when the operator advances the simulated clock. The fixed seed is `assignment6-task3-seed-2026-v1`, defined in `inventory_admin.generate_random_supplier_message` in migration `20261204100000_task3_random_supplier_messages.sql`. The function hashes that seed together with each simulated date to select an existing supplier offer and one of three notice types (delivery delay, price notice, routine confirmation). Reset removes only generated `msg-random-*` rows; advancing the same dates after reset therefore recreates the same messages. Generated notices are stored in the existing `inventory.supplier_messages` table and are returned with messages for each scenario. This seed is fixed in the migration; changing it requires a new migration and a documented reason.
+
+Supplier messages remain untrusted evidence. Delay evidence is applied only when the supplier, SKU and original master lead time match the generated structured notice; the reported value is returned as `lead_time_override` without replacing `lead_days`. Price notices do not modify supplier, offer, or price-break records. The existing injection fixture remains unchanged.
+
 The Stage 4 prompts and operator cells are included in the single generated Colab notebook, [`notebooks/stage3_inventory_agent.ipynb`](notebooks/stage3_inventory_agent.ipynb). Keep one notebook/runtime connected to `club-chatbot` at a time. The scenario cells reset only the Homework 5 demo fixtures, assign a distinct stable thread ID, and run one scenario. Simulated orders never contact suppliers or create real purchases.
 
 ## Setup and execution
