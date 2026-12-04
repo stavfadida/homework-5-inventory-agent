@@ -118,6 +118,8 @@ def test_disruption_plan_switches_from_delayed_north_to_west():
                           {"PAPER-A4": rows_for_daily("PAPER-A4", 20)})
     plan = InventoryService(client).plan_orders("disruption")
     assert plan["orders_by_supplier"]["west"][0]["sku"] == "PAPER-A4"
+    assert plan["orders_by_supplier"]["west"][0]["quantity_units"] == 220
+    assert plan["order_costs"]["west"]["order_total"] == "1232.00"
     assert plan["evidence"][0]["supplier_id"] == "west"
     assert plan["evidence"][0]["lead_days"] == 3
     north_lead, source = InventoryService._lead_days(
@@ -131,6 +133,112 @@ def test_disruption_plan_switches_from_delayed_north_to_west():
     assert west_lead == 3
     assert west_source == "supplier master data"
     assert plan["delivery_gaps"] == []
+
+
+def _dated_receipt_plan_client(due_on):
+    inventory = [{"sku": "PAPER-A4", "product_name": "Paper", "category": "paper",
+                  "unit_name": "ream", "on_hand_units": 160, "safety_stock_units": 40,
+                  "on_order_units": 200, "cumulative_cap_units": 1200}]
+    options = {"PAPER-A4": [
+        make_option("north", "PAPER-A4", "5.00", lead=2, pack=25, moq=50,
+                    minimum="100"),
+        make_option("west", "PAPER-A4", "5.60", lead=3, pack=10, moq=30,
+                    minimum="100"),
+    ]}
+    messages = {"disruption": [{
+        "message_id": "msg-disruption-north",
+        "supplier_name": "North Paper Co.",
+        "received_on": "2026-03-01",
+        "message_body": "A disruption has increased paper lead time from 2 days to 21 days.",
+    }]}
+    state = {"run_id": "dated-receipt", "simulated_date": "2026-03-01",
+             "deadline": "2026-03-15", "shared_budget": "20000.00",
+             "budget_reserved": "19700.00"}
+    return FakeSupabase(
+        inventory, options, messages, state,
+        {"PAPER-A4": rows_for_daily("PAPER-A4", 20)},
+        {"PAPER-A4": [{"due_on": due_on, "quantity_units": 200}]},
+    )
+
+
+def test_reorder_point_does_not_count_receipt_before_due_date():
+    inventory = [{"sku": "PAPER-A4", "on_hand_units": 80,
+                  "safety_stock_units": 40, "on_order_units": 200,
+                  "cumulative_cap_units": 1200}]
+    option = make_option("west", "PAPER-A4", "5.60", lead=3)
+    client = FakeSupabase(
+        inventory, {"PAPER-A4": [option]}, {},
+        {"run_id": "rop-dated-receipt", "simulated_date": "2026-03-01",
+         "deadline": "2026-03-15", "shared_budget": "20000.00",
+         "budget_reserved": "0.00"},
+        {"PAPER-A4": rows_for_daily("PAPER-A4", 20)},
+        {"PAPER-A4": [{"due_on": "2026-03-12", "quantity_units": 200}]},
+    )
+
+    result = InventoryService(client).reorder_point("PAPER-A4", "west")
+
+    assert result["inventory_position_units"] == 80
+    assert result["reorder_point_units"] == 100
+    assert result["reorder_required"] is True
+
+
+def test_reorder_point_credits_receipt_arriving_within_supplier_lead_time():
+    inventory = [{"sku": "PAPER-A4", "on_hand_units": 80,
+                  "safety_stock_units": 40, "on_order_units": 50,
+                  "cumulative_cap_units": 1200}]
+    option = make_option("west", "PAPER-A4", "5.60", lead=3)
+    client = FakeSupabase(
+        inventory, {"PAPER-A4": [option]}, {},
+        {"run_id": "rop-timely-receipt", "simulated_date": "2026-03-01",
+         "deadline": "2026-03-15", "shared_budget": "20000.00",
+         "budget_reserved": "0.00"},
+        {"PAPER-A4": rows_for_daily("PAPER-A4", 20)},
+        {"PAPER-A4": [{"due_on": "2026-03-03", "quantity_units": 50}]},
+    )
+
+    result = InventoryService(client).reorder_point("PAPER-A4", "west")
+
+    assert result["inventory_position_units"] == 80
+    assert result["reorder_point_units"] == 100
+    assert result["reorder_required"] is False
+
+
+def test_plan_orders_warns_when_march_12_receipt_is_not_available_yet():
+    client = _dated_receipt_plan_client("2026-03-12")
+
+    result = InventoryService(client).plan_orders("disruption")
+
+    assert result["orders_by_supplier"]["west"][0]["quantity_units"] == 50
+    assert result["heuristic_total"] == "280.00"
+    assert result["warnings"] == [{
+        "sku": "PAPER-A4", "type": "budget_limited_quantity",
+        "requested_units": 60, "planned_units": 50,
+        "message": "The planned quantity is below the calculated deadline coverage need because of the remaining budget.",
+    }]
+
+
+def test_plan_orders_budget_warning_is_unchanged_without_pending_receipts():
+    client = _dated_receipt_plan_client("2026-03-12")
+    client.inventory[0]["on_order_units"] = 0
+    client.receipts["PAPER-A4"] = []
+
+    result = InventoryService(client).plan_orders("disruption")
+
+    assert result["orders_by_supplier"]["west"][0]["quantity_units"] == 50
+    assert result["warnings"][0]["requested_units"] == 220
+    assert result["warnings"][0]["planned_units"] == 50
+
+
+def test_plan_orders_warns_when_receipt_arrives_after_deadline():
+    client = _dated_receipt_plan_client("2026-03-16")
+
+    result = InventoryService(client).plan_orders("disruption")
+
+    assert result["orders_by_supplier"]["west"][0]["quantity_units"] == 50
+    assert result["heuristic_total"] == "280.00"
+    assert len(result["warnings"]) == 1
+    assert result["warnings"][0]["requested_units"] == 220
+    assert result["warnings"][0]["planned_units"] < result["warnings"][0]["requested_units"]
 
 
 def test_fixed_north_paper_delay_does_not_override_another_sku():

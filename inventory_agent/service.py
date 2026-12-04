@@ -242,12 +242,32 @@ class InventoryService:
         demand = self._demand(sku)
         lead = int(offer["lead_days"])
         rop = calculate_reorder_point(demand["daily_demand"], lead, int(item["safety_stock_units"]))
-        position = int(item["on_hand_units"]) + int(item["on_order_units"])
+        state = self._get_state()
+        today = date.fromisoformat(str(state["simulated_date"])[:10])
+        receipts = self._scheduled_receipts(sku, int(item["on_order_units"]))
+        arrived = sum(receipt.quantity for receipt in receipts if receipt.due_on <= today)
+        position = int(item["on_hand_units"]) + arrived
+        arrival_date = today + timedelta(days=lead)
+        if any(today < receipt.due_on <= arrival_date for receipt in receipts):
+            receipt_map: dict[date, int] = {}
+            for receipt in receipts:
+                if today <= receipt.due_on <= arrival_date:
+                    receipt_map[receipt.due_on] = receipt_map.get(receipt.due_on, 0) + receipt.quantity
+            projected = Decimal(int(item["on_hand_units"]))
+            daily_demand = money(demand["daily_demand"])
+            for offset in range(lead):
+                current = today + timedelta(days=offset)
+                projected += receipt_map.get(current, 0)
+                projected -= daily_demand
+            projected += receipt_map.get(arrival_date, 0)
+            reorder_required = projected <= int(item["safety_stock_units"])
+        else:
+            reorder_required = position <= rop
         return {"sku": sku, "supplier_id": supplier_id,
                 "daily_demand": format(money(demand["daily_demand"]), "f"),
                 "lead_days": lead, "safety_stock_units": item["safety_stock_units"],
                 "reorder_point_units": rop, "inventory_position_units": position,
-                "reorder_required": position <= rop}
+                "reorder_required": reorder_required}
 
     def predict_stockout(self, sku: str) -> dict[str, Any]:
         item = self._get_item(sku)
@@ -328,6 +348,7 @@ class InventoryService:
         evidence: list[dict[str, Any]] = []
         remaining_budget = money(state["shared_budget"]) - money(state.get("budget_reserved", 0))
         cap_reserved: dict[str, int] = {}
+        requested_quantities: dict[str, int] = {}
         # Planning may shrink a basket by many packs. Keep the supplier offers
         # read for each SKU so each repricing step remains local instead of
         # issuing repeated PostgREST reads inside the budget loop.
@@ -353,14 +374,32 @@ class InventoryService:
                 exclusions = [str(r["sales_date"]) for r in self.get_sales_history(sku, 90)
                               if "one-off" in str(r.get("annotation") or "").lower()]
             demand = self._demand(sku, exclude_sales_ids=exclusions)
-            available = int(item["on_hand_units"]) + int(item["on_order_units"])
+            receipts = self._scheduled_receipts(sku, int(item["on_order_units"]))
+            arrived = sum(receipt.quantity for receipt in receipts
+                          if receipt.due_on <= today)
+            available = int(item["on_hand_units"]) + arrived
             choices: list[tuple[tuple[int, int, Decimal, str], dict[str, Any]]] = []
             options_by_sku[sku] = self.get_supplier_options(sku)
             for option in options_by_sku[sku]:
                 lead, source = self._lead_days(option, messages, scenario, sku=sku)
                 target = money(demand["daily_demand"]) * Decimal(lead + days_to_deadline)
                 target += Decimal(int(item["safety_stock_units"]))
-                needed = max(0, ceil_int(target) - available)
+                deadline_receipts = sum(receipt.quantity for receipt in receipts
+                                        if receipt.due_on <= deadline)
+                total_needed = max(0, ceil_int(target)
+                                   - int(item["on_hand_units"]) - deadline_receipts)
+                arrival_date = today + timedelta(days=lead)
+                projected = Decimal(int(item["on_hand_units"]))
+                coverage_needed = 0
+                daily_demand = money(demand["daily_demand"])
+                for offset in range(days_to_deadline + 1):
+                    current = today + timedelta(days=offset)
+                    projected += sum(receipt.quantity for receipt in receipts
+                                     if receipt.due_on == current)
+                    projected -= daily_demand
+                    if current >= arrival_date:
+                        coverage_needed = max(coverage_needed, max(0, ceil_int(-projected)))
+                needed = max(total_needed, coverage_needed)
                 if needed == 0:
                     continue
                 qty = feasible_quantity(needed, pack_size=int(option["pack_size"]),
@@ -387,7 +426,8 @@ class InventoryService:
                 late = int(lead > stock_days)
                 score = (late, lead, money(cost["order_total"]), str(option["supplier_id"]))
                 choices.append((score, {"option": option, "line": line, "lead": lead,
-                                        "lead_evidence": source, "cost": cost, "stock_days": stock_days}))
+                                        "lead_evidence": source, "cost": cost, "stock_days": stock_days,
+                                        "needed": needed}))
             if not choices:
                 evidence.append({"sku": sku, "status": "no_feasible_supplier_or_no_reorder_need"})
                 continue
@@ -395,6 +435,7 @@ class InventoryService:
             supplier_id = str(chosen["option"]["supplier_id"])
             planned.setdefault(supplier_id, []).append(chosen["line"])
             cap_reserved[sku] = chosen["line"]["quantity_units"]
+            requested_quantities[sku] = chosen["needed"]
             evidence.append({"sku": sku, "supplier_id": supplier_id,
                              "quantity_units": chosen["line"]["quantity_units"],
                              "lead_days": chosen["lead"], "lead_evidence": chosen["lead_evidence"],
@@ -438,18 +479,41 @@ class InventoryService:
                 total = remaining_budget + Decimal("0.01")
         costs, total = grouped_costs() if planned else ({}, Decimal("0"))
         final_lines = {line["sku"]: line for lines in planned.values() for line in lines}
+        warnings: list[dict[str, Any]] = []
         for row in evidence:
             final = final_lines.get(row["sku"])
             if final:
                 row["quantity_units"] = final["quantity_units"]
                 row["status"] = "included"
+                requested = requested_quantities.get(row["sku"], final["quantity_units"])
+                if final["quantity_units"] < requested:
+                    warning = {
+                        "sku": row["sku"],
+                        "type": "budget_limited_quantity",
+                        "requested_units": requested,
+                        "planned_units": final["quantity_units"],
+                        "message": "The planned quantity is below the calculated deadline coverage need because of the remaining budget.",
+                    }
+                    row["warning"] = warning["message"]
+                    warnings.append(warning)
             elif row.get("status") != "no_feasible_supplier_or_no_reorder_need":
                 row["status"] = row.get("status", "omitted_to_fit_budget")
+                requested = requested_quantities.get(row["sku"], 0)
+                if requested:
+                    warning = {
+                        "sku": row["sku"],
+                        "type": "budget_limited_quantity",
+                        "requested_units": requested,
+                        "planned_units": 0,
+                        "message": "No feasible quantity could be included within the remaining budget.",
+                    }
+                    row["warning"] = warning["message"]
+                    warnings.append(warning)
         return _safe_json({"scenario": scenario, "planning_date": today,
                            "deadline": deadline, "remaining_budget": remaining_budget,
                            "existing_orders": existing_orders,
                            "heuristic_total": total, "orders_by_supplier": planned,
-                           "order_costs": costs, "evidence": evidence,
+                           "order_costs": costs, "evidence": evidence, "warnings": warnings,
                            "method": "Urgency-first heuristic; ranks projected stockouts, evaluates lead time and delivered supplier costs, groups each supplier into one order, and reduces least-urgent quantities by full packs to fit budget. Not a global optimum.",
                            "planning_limits": [
                                "Stage 1's read_inventory RPC provides current on-order totals but not cumulative ordered line quantities; the draft-order RPC remains authoritative for cross-order SKU caps.",
