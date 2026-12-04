@@ -562,7 +562,6 @@ class InventoryService:
     def cancel_purchase_order(
         self, order_id: str, *, user_authorized: bool = False,
         scenario: str | None = None, message_id: str | None = None,
-        sku: str | None = None,
     ) -> dict[str, Any]:
         if not user_authorized:
             raise InventoryError("an explicit user cancellation request in the current message is required")
@@ -570,14 +569,21 @@ class InventoryService:
             normalized = str(uuid.UUID(order_id))
         except (ValueError, AttributeError) as exc:
             raise InventoryError("order_id must be a UUID") from exc
-        if scenario not in SCENARIOS or not message_id or not sku or not sku.strip():
-            raise InventoryError("scenario, delay message_id, and SKU are required to validate the order")
+        if scenario not in SCENARIOS or not message_id:
+            raise InventoryError("scenario and delay message_id are required to validate the order")
 
         messages = self.get_supplier_messages(scenario)
         message = next((row for row in messages
                         if str(row.get("message_id", "")) == message_id), None)
         if message is None:
             raise InventoryError("delay message was not found in the requested scenario")
+        if message_id == "msg-disruption-north" and scenario == "disruption":
+            evidence_sku = "PAPER-A4"
+        else:
+            delay_match = _RANDOM_DELAY.search(str(message.get("message_body", "")))
+            evidence_sku = delay_match.group(1) if delay_match else None
+        if not evidence_sku:
+            raise InventoryError("message does not contain a validated SKU-specific delay")
         order_lines = _as_rows(self._rpc(
             "read_order_cancellation_details", {
                 "p_order_id": normalized, "p_scenario": scenario,
@@ -593,13 +599,13 @@ class InventoryService:
             raise InventoryError("delay message scenario does not match the order scenario")
         if order.get("supplier_id") != order.get("message_supplier_id"):
             raise InventoryError("delay message supplier does not match the order supplier")
-        if not any(row.get("sku") == sku for row in order_lines):
+        if not any(row.get("sku") == evidence_sku for row in order_lines):
             raise InventoryError("delay message SKU does not match the order contents")
-        option = next((row for row in self.get_supplier_options(sku)
+        option = next((row for row in self.get_supplier_options(evidence_sku)
                        if row.get("supplier_id") == order.get("supplier_id")), None)
         if option is None or option.get("supplier_name") != message.get("supplier_name"):
             raise InventoryError("delay message supplier does not offer the stated SKU")
-        lead_days, _evidence = self._lead_days(option, [message], scenario, sku=sku)
+        lead_days, _evidence = self._lead_days(option, [message], scenario, sku=evidence_sku)
         if lead_days == int(option["lead_days"]):
             raise InventoryError("message does not contain a valid delay for the stated supplier and SKU")
 

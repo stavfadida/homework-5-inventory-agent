@@ -180,12 +180,12 @@ def test_cancel_requires_explicit_current_turn_user_request(capsys):
             raise AssertionError(f"Unexpected RPC {name}")
 
         def cancel_purchase_order(
-            self, order_id, *, user_authorized=False, scenario=None, message_id=None, sku=None
+            self, order_id, *, user_authorized=False, scenario=None, message_id=None
         ):
             self.authorization_flags.append(user_authorized)
             return super().cancel_purchase_order(
                 order_id, user_authorized=user_authorized, scenario=scenario,
-                message_id=message_id, sku=sku,
+                message_id=message_id,
             )
 
     class CancelModel:
@@ -202,7 +202,7 @@ def test_cancel_requires_explicit_current_turn_user_request(capsys):
                 return AIMessage(content="", tool_calls=[{
                     "name": "cancel_purchase_order", "args": {
                         "order_id": order_id, "scenario": "disruption",
-                        "message_id": "msg-disruption-north", "sku": "PAPER-A4",
+                        "message_id": "msg-disruption-north",
                     },
                     "id": f"cancel-call-{self.calls}", "type": "tool_call",
                 }])

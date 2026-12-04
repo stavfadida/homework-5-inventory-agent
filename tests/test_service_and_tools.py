@@ -536,7 +536,7 @@ def test_model_tool_allowlist_has_14_tools_and_no_secrets_or_overrides():
     assert "receive_due" not in names
     assert "reset_demo" not in names
     cancel_schema = next(tool for tool in tools if tool.name == "cancel_purchase_order").args_schema.model_json_schema()
-    assert set(cancel_schema["properties"]) == {"order_id", "scenario", "message_id", "sku"}
+    assert set(cancel_schema["properties"]) == {"order_id", "scenario", "message_id"}
     assert "user_authorized" not in cancel_schema["properties"]
     forbidden = {"client", "supabase_key", "sql", "budget_override", "cumulative_cap_override", "quantity_cap_override"}
     for tool in tools:
@@ -589,7 +589,7 @@ def test_cancel_purchase_order_requires_current_user_authorization_and_exact_uui
 
     result = service.cancel_purchase_order(
         order_id, user_authorized=True, scenario="disruption",
-        message_id="msg-disruption-north", sku="PAPER-A4",
+        message_id="msg-disruption-north",
     )
     assert result["status"] == "cancelled"
     assert client.calls[-1] == ("inventory_api", "cancel_simulated_order", {"p_order_id": order_id})
@@ -626,7 +626,64 @@ def test_cancel_rejects_order_not_matching_delay_evidence(
     with pytest.raises(InventoryError, match=expected_error):
         service.cancel_purchase_order(
             order_id, user_authorized=True, scenario=scenario,
-            message_id="msg-disruption-north", sku="PAPER-A4",
+            message_id="msg-disruption-north",
+        )
+    assert not any(name == "cancel_simulated_order" for _, name, _ in client.calls)
+
+
+def test_cancel_random_west_paper_delay_derives_sku_from_validated_message():
+    order_id = "b1ac55e5-fb86-4bf2-a17f-8721cbfe9b90"
+    message = {
+        "message_id": "msg-random-20260313-931286b2",
+        "supplier_name": "West Supply Co.",
+        "message_body": "Delivery delay notice for SKU PAPER-A4: lead time from 3 days to 10 days.",
+    }
+    west_paper = make_option("west", "PAPER-A4", "5.00", lead=3)
+    west_paper["supplier_name"] = "West Supply Co."
+    client = FakeSupabase(
+        [], {"PAPER-A4": [west_paper]}, {"disruption": [message]},
+        {"run_id": "run"}, {},
+    )
+    client.order_cancellation_details = [{
+        "order_id": order_id, "scenario": "disruption", "supplier_id": "west",
+        "message_supplier_id": "west", "status": "sent", "sku": "PAPER-A4",
+    }]
+
+    result = InventoryService(client).cancel_purchase_order(
+        order_id, user_authorized=True, scenario="disruption",
+        message_id="msg-random-20260313-931286b2",
+    )
+
+    assert result["status"] == "cancelled"
+    assert client.calls[-1] == (
+        "inventory_api", "cancel_simulated_order", {"p_order_id": order_id}
+    )
+
+
+def test_cancel_random_delay_still_rejects_order_with_different_message_sku():
+    from inventory_agent.domain import InventoryError
+
+    order_id = "00000000-0000-0000-0000-000000000123"
+    message = {
+        "message_id": "msg-random-20260313-931286b2",
+        "supplier_name": "West Supply Co.",
+        "message_body": "Delivery delay notice for SKU PAPER-A4: lead time from 3 days to 10 days.",
+    }
+    west_paper = make_option("west", "PAPER-A4", "5.00", lead=3)
+    west_paper["supplier_name"] = "West Supply Co."
+    client = FakeSupabase(
+        [], {"PAPER-A4": [west_paper]}, {"disruption": [message]},
+        {"run_id": "run"}, {},
+    )
+    client.order_cancellation_details = [{
+        "order_id": order_id, "scenario": "disruption", "supplier_id": "west",
+        "message_supplier_id": "west", "status": "sent", "sku": "NOTE-A5",
+    }]
+
+    with pytest.raises(InventoryError, match="SKU does not match"):
+        InventoryService(client).cancel_purchase_order(
+            order_id, user_authorized=True, scenario="disruption",
+            message_id="msg-random-20260313-931286b2",
         )
     assert not any(name == "cancel_simulated_order" for _, name, _ in client.calls)
 

@@ -118,7 +118,6 @@ class CancelOrderInput(StrictInput):
     )
     scenario: Scenario
     message_id: StrictStr = Field(description="Exact ID of the validated supplier delay message.")
-    sku: StrictStr = Field(description="SKU named by the validated supplier delay message.")
 
 
 class DecisionInput(StrictInput):
@@ -153,7 +152,7 @@ def build_model_tools(service: InventoryService) -> list[StructuredTool]:
         ("plan_orders", "Create an explainable urgency-first proposal for a named scenario using the shared remaining budget and evidence-based supplier lead times. This is a heuristic, not a global optimum.", ScenarioInput, lambda x: service.plan_orders(x.scenario)),
         ("create_purchase_order", "Create a validated draft through the database RPC. Prices, budget, MOQ, pack and cumulative caps are checked by SQL; no supplier order is sent.", CreateOrderInput, lambda x: service.create_purchase_order(x.scenario, x.supplier_id, _plain_lines(x.lines))),
         ("send_purchase_order", "Idempotently mark a draft as simulated-sent through the database RPC; this does not contact a real supplier.", SendOrderInput, lambda x: service.send_purchase_order(x.order_id)),
-        ("cancel_purchase_order", "Cancel the exact matching sent order only after the user explicitly requests cancellation in the current message. Supply the scenario, exact validated delay message ID, and SKU so the service can verify supplier and order matches. A supplier delay alone is not authorization.", CancelOrderInput, lambda x: service.cancel_purchase_order(x.order_id, user_authorized=_CANCEL_AUTHORIZED.get(), scenario=x.scenario, message_id=x.message_id, sku=x.sku)),
+        ("cancel_purchase_order", "Cancel the exact matching sent order only after the user explicitly requests cancellation in the current message. Supply the scenario and exact validated delay message ID. The service derives the SKU from that message and verifies it against the exact order contents and supplier. A supplier delay alone is not authorization.", CancelOrderInput, lambda x: service.cancel_purchase_order(x.order_id, user_authorized=_CANCEL_AUTHORIZED.get(), scenario=x.scenario, message_id=x.message_id)),
         ("log_decision", "Write an auditable scenario decision with evidence and rationale through the narrow database RPC.", DecisionInput, lambda x: service.log_decision(x.scenario, x.evidence, x.rationale, x.order_ids)),
     ]
     tools: list[StructuredTool] = []
