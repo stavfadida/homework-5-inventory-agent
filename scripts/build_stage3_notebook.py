@@ -363,13 +363,14 @@ This checks graph shape and the exact model tool allowlist without making anothe
         code_cell("""EXPECTED_MODEL_TOOLS = {
     "list_inventory", "get_sales_history", "get_supplier_options", "get_supplier_messages",
     "estimate_demand", "calculate_eoq", "reorder_point", "predict_stockout",
-    "order_total_cost", "plan_orders", "create_purchase_order", "send_purchase_order", "log_decision",
+    "order_total_cost", "plan_orders", "create_purchase_order", "send_purchase_order",
+    "cancel_purchase_order", "log_decision",
 }
 assert {tool.name for tool in RUNTIME["model_tools"]} == EXPECTED_MODEL_TOOLS
 assert len(RUNTIME["model_tools"]) == 14
 assert set(GRAPH.get_graph().nodes) >= {"agent", "tools"}
 assert not ({"reset_scenario", "receive_due", "advance_demo_clock", "execute_sql"} & EXPECTED_MODEL_TOOLS)
-print("Graph and 13-tool boundary checks passed.")
+print("Graph and 14-tool boundary checks passed.")
 """, tags=["acceptance_checks"]),
         markdown_cell("""## PostgreSQL reconnection check (no model invocation)
 
