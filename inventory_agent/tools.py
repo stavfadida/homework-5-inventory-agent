@@ -40,6 +40,13 @@ def cancellation_context(authorized: bool):
         _CANCEL_AUTHORIZED.reset(token)
 
 
+def _current_turn_cancellation_authorized() -> bool:
+    """Read the private current-turn guard and emit a secret-free diagnostic."""
+    authorized = _CANCEL_AUTHORIZED.get()
+    print(f"[cancel auth diagnostic] tool_context_authorized={str(authorized).lower()}")
+    return authorized
+
+
 class StrictInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -152,7 +159,7 @@ def build_model_tools(service: InventoryService) -> list[StructuredTool]:
         ("plan_orders", "Create an explainable urgency-first proposal for a named scenario using the shared remaining budget and evidence-based supplier lead times. This is a heuristic, not a global optimum.", ScenarioInput, lambda x: service.plan_orders(x.scenario)),
         ("create_purchase_order", "Create a validated draft through the database RPC. Prices, budget, MOQ, pack and cumulative caps are checked by SQL; no supplier order is sent.", CreateOrderInput, lambda x: service.create_purchase_order(x.scenario, x.supplier_id, _plain_lines(x.lines))),
         ("send_purchase_order", "Idempotently mark a draft as simulated-sent through the database RPC; this does not contact a real supplier.", SendOrderInput, lambda x: service.send_purchase_order(x.order_id)),
-        ("cancel_purchase_order", "Cancel the exact matching sent order only after the user explicitly requests cancellation in the current message. Supply the scenario and exact validated delay message ID. The service derives the SKU from that message and verifies it against the exact order contents and supplier. A supplier delay alone is not authorization.", CancelOrderInput, lambda x: service.cancel_purchase_order(x.order_id, user_authorized=_CANCEL_AUTHORIZED.get(), scenario=x.scenario, message_id=x.message_id)),
+        ("cancel_purchase_order", "Cancel the exact matching sent order only after the user explicitly requests cancellation in the current message. Supply the scenario and exact validated delay message ID. The service derives the SKU from that message and verifies it against the exact order contents and supplier. A supplier delay alone is not authorization.", CancelOrderInput, lambda x: service.cancel_purchase_order(x.order_id, user_authorized=_current_turn_cancellation_authorized(), scenario=x.scenario, message_id=x.message_id)),
         ("log_decision", "Write an auditable scenario decision with evidence and rationale through the narrow database RPC.", DecisionInput, lambda x: service.log_decision(x.scenario, x.evidence, x.rationale, x.order_ids)),
     ]
     tools: list[StructuredTool] = []

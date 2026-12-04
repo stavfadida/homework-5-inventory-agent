@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import MemorySaver
 
 from inventory_agent import gradio_ui
-from inventory_agent.stage3 import turn_config
+from inventory_agent.stage3 import build_inventory_graph, turn_config
 
 
 class Message:
@@ -258,6 +261,90 @@ def test_failed_agent_turn_keeps_prompt_visible_and_send_can_continue(monkeypatc
     assert calls[-1] == (cancellation, calls[0][1], "disruption")
     assert cancellation_history[-2] == {"role": "user", "content": cancellation}
     assert "sanitized diagnostic" in capsys.readouterr().out
+
+
+def test_exact_live_cancellation_authorization_reaches_tool_through_gradio(monkeypatch, capsys):
+    exact_prompt = (
+        "I explicitly authorize you to cancel purchase order "
+        "b1ac55e5-fb86-4bf2-a17f-8721cbfe9b90. The matching validated supplier "
+        "delay message is msg-random-20260313-931286b2. Please use the "
+        "cancel_purchase_order tool to cancel this exact order."
+    )
+    order_id = "b1ac55e5-fb86-4bf2-a17f-8721cbfe9b90"
+    message_id = "msg-random-20260313-931286b2"
+
+    class CancellationService:
+        def __init__(self):
+            self.authorization = []
+
+        def _get_state(self):
+            return {"run_id": "run-1", "simulated_date": "2026-03-13",
+                    "currency": "USD", "shared_budget": "20000", "budget_reserved": "0"}
+
+        def _rpc(self, name, params):
+            assert name == "read_purchase_orders"
+            assert params == {"p_scenario": "disruption"}
+            return []
+
+        def cancel_purchase_order(
+            self, requested_order_id, *, user_authorized=False, scenario=None,
+            message_id=None,
+        ):
+            self.authorization.append((
+                requested_order_id, user_authorized, scenario, message_id,
+            ))
+            return {"order_id": requested_order_id, "status": "cancelled"}
+
+    class ExactPromptModel:
+        def __init__(self):
+            self.calls = 0
+            self.seen_user_prompt = None
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                user = next(message for message in messages if isinstance(message, HumanMessage))
+                self.seen_user_prompt = user.content
+                return AIMessage(content="", tool_calls=[{
+                    "name": "cancel_purchase_order",
+                    "args": {"order_id": order_id, "scenario": "disruption",
+                             "message_id": message_id},
+                    "id": "exact-live-cancel", "type": "tool_call",
+                }])
+            return AIMessage(content="Cancellation request was authorized and processed.")
+
+    fake_gradio = FakeGradio()
+    monkeypatch.setitem(sys.modules, "gradio", fake_gradio)
+    service = CancellationService()
+    model = ExactPromptModel()
+    graph, _tools = build_inventory_graph(service, model, MemorySaver())
+    demo = gradio_ui.build_gradio_ui(
+        {"graph": graph, "service": service},
+        reset_demo=lambda _scenario: None,
+        advance_clock=lambda _date: None,
+    )
+    session, *_ = demo.load_event({"run_id": "", "scenario": "disruption", "threads": {}})
+    send = next(component for component in demo.components if component.label == "Send")
+
+    # Gradio runs synchronous callbacks in a worker thread; LangGraph then
+    # dispatches graph nodes/tools through its own executor boundary.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        history, _cleared, _session, *_ = executor.submit(
+            send.events["click"], exact_prompt, "disruption", session,
+        ).result()
+
+    assert model.seen_user_prompt == exact_prompt
+    assert service.authorization == [(order_id, True, "disruption", message_id)]
+    diagnostic = capsys.readouterr().out
+    assert "[cancel auth diagnostic] run_turn_detected=true" in diagnostic
+    assert "[cancel auth diagnostic] tool_context_authorized=true" in diagnostic
+    assert history[-2] == {"role": "user", "content": exact_prompt}
+    assert history[-1] == {
+        "role": "assistant", "content": "Cancellation request was authorized and processed."
+    }
 
 
 def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch, capsys):

@@ -390,9 +390,12 @@ def run_turn(
         )))
     messages.append(("user", prompt))
     try:
-        with scenario_context(scenario), cancellation_context(
-            _user_explicitly_requested_cancellation(prompt)
-        ):
+        cancellation_authorized = _user_explicitly_requested_cancellation(prompt)
+        print(
+            "[cancel auth diagnostic] run_turn_detected="
+            f"{str(cancellation_authorized).lower()}"
+        )
+        with scenario_context(scenario), cancellation_context(cancellation_authorized):
             for update in graph.stream({"messages": messages}, config, stream_mode="updates"):
                 updates.append(update)
     except Exception as exc:
