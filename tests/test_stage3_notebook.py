@@ -133,7 +133,7 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
 
     model = ScriptedModel()
     graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
-    assert len(tools) == 13
+    assert len(tools) == 14
     assert model.bind_options["parallel_tool_calls"] is False
     app["run_turn"](graph, "Estimate pen demand.", "test-thread-stage3", scenario="disruption")
     output = capsys.readouterr().out
@@ -151,6 +151,102 @@ def test_inline_graph_runs_with_scripted_tool_call_and_no_live_model(capsys):
     app["run_turn"](graph, "Continue the same conversation.", "test-thread-stage3")
     persisted = graph.get_state({"configurable": {"thread_id": "test-thread-stage3"}})
     assert sum(getattr(message, "type", None) == "human" for message in persisted.values["messages"]) == 2
+
+
+def test_cancel_requires_explicit_current_turn_user_request(capsys):
+    _, app = _load_inline_application()
+    order_id = "00000000-0000-0000-0000-000000000123"
+
+    class CancelService(app["InventoryService"]):
+        def __init__(self):
+            self.cancel_calls = []
+            self.authorization_flags = []
+
+        def _rpc(self, name, params):
+            if name == "read_supplier_messages":
+                return [{"message_id": "msg-disruption-north", "supplier_name": "North",
+                         "message_body": "A disruption has increased paper lead time from 2 days to 21 days."}]
+            if name == "read_supplier_options":
+                return [{"supplier_id": "north", "supplier_name": "North", "lead_days": 2,
+                         "price_breaks": []}]
+            if name == "read_order_cancellation_details":
+                return [{"order_id": order_id, "scenario": "disruption", "supplier_id": "north",
+                         "message_supplier_id": "north", "status": "sent", "sku": "PAPER-A4"}]
+            if name == "cancel_simulated_order":
+                self.cancel_calls.append((name, params))
+                return {"order_id": params["p_order_id"], "status": "cancelled",
+                        "cancelled_on": "2026-03-12", "idempotent_replay": False}
+            raise AssertionError(f"Unexpected RPC {name}")
+
+        def cancel_purchase_order(
+            self, order_id, *, user_authorized=False, scenario=None, message_id=None, sku=None
+        ):
+            self.authorization_flags.append(user_authorized)
+            return super().cancel_purchase_order(
+                order_id, user_authorized=user_authorized, scenario=scenario,
+                message_id=message_id, sku=sku,
+            )
+
+    class CancelModel:
+        def __init__(self):
+            self.calls = 0
+            self.tool_result = None
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "cancel_purchase_order", "args": {
+                        "order_id": order_id, "scenario": "disruption",
+                        "message_id": "msg-disruption-north", "sku": "PAPER-A4",
+                    },
+                    "id": f"cancel-call-{self.calls}", "type": "tool_call",
+                }])
+            tool_messages = [message for message in messages
+                             if getattr(message, "type", None) == "tool"]
+            self.tool_result = tool_messages[-1].content if tool_messages else ""
+            if "explicit user cancellation request" in self.tool_result:
+                return AIMessage(content="The delay affects this sent order. I have not cancelled it; please tell me if you want cancellation.")
+            assert '"status": "cancelled"' in self.tool_result
+            return AIMessage(content="The order cancellation succeeded; status is cancelled.")
+
+    # Even if a model attempts cancellation after merely hearing about a delay,
+    # the current-turn authorization guard rejects the write before its RPC.
+    no_approval_service = CancelService()
+    no_approval_graph, _ = app["build_inventory_graph"](
+        no_approval_service, CancelModel(), MemorySaver()
+    )
+    app["run_turn"](
+        no_approval_graph,
+        "The supplier reported a delay. Tell me what it affects; do not cancel anything.",
+        "cancel-without-approval-test", scenario="disruption",
+    )
+    no_approval_output = capsys.readouterr().out
+    assert no_approval_service.cancel_calls == []
+    assert no_approval_service.authorization_flags == [False]
+    assert "I have not cancelled it" in no_approval_output
+
+    # The same tool call succeeds only when the latest user turn explicitly
+    # requests cancellation; it receives the exact order_id and reports result.
+    approved_service = CancelService()
+    approved_graph, _ = app["build_inventory_graph"](
+        approved_service, CancelModel(), MemorySaver()
+    )
+    app["run_turn"](
+        approved_graph,
+        f"Please cancel the sent order {order_id}.",
+        "cancel-with-approval-test", scenario="disruption",
+    )
+    approved_output = capsys.readouterr().out
+    assert approved_service.cancel_calls == [(
+        "cancel_simulated_order", {"p_order_id": order_id}
+    )]
+    assert approved_service.authorization_flags == [True]
+    assert '"status": "cancelled"' in approved_output
+    assert "cancellation succeeded" in approved_output
 
 
 def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(capsys):
@@ -197,7 +293,7 @@ def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(caps
 
     model = RecoveringModel()
     graph, tools = app["build_inventory_graph"](FakeService(), model, MemorySaver())
-    assert len(tools) == 13
+    assert len(tools) == 14
     assert "copy the exact SKU identifier from its results" in app["SYSTEM_INSTRUCTIONS"]
     assert "copy its exact supplier_id" in app["SYSTEM_INSTRUCTIONS"]
     assert "use `consolidation`, never a different scenario such as `budget`" in app["SYSTEM_INSTRUCTIONS"]
@@ -282,7 +378,7 @@ def test_disruption_turn_blocks_consolidation_and_budget_tool_arguments(capsys):
 
     service = FakeService()
     graph, tools = app["build_inventory_graph"](service, ScriptedModel(), MemorySaver())
-    assert len(tools) == 13
+    assert len(tools) == 14
     app["run_turn"](graph, "Disruption only.", "disruption-context-guard-test", scenario="disruption")
     state = graph.get_state({"configurable": {"thread_id": "disruption-context-guard-test"}})
     tool_errors = [m for m in state.values["messages"]
@@ -351,7 +447,7 @@ def test_transport_error_returns_correlated_tool_message_without_retry(capsys):
 
     model = Model()
     graph, tools = app["build_inventory_graph"](service, model, MemorySaver())
-    assert len(tools) == 13
+    assert len(tools) == 14
     app["run_turn"](graph, "Create the disruption order.", "transport-error-tool-message-test")
     state = graph.get_state({"configurable": {"thread_id": "transport-error-tool-message-test"}})
     tool_messages = [message for message in state.values["messages"]
@@ -576,7 +672,7 @@ def test_generated_notebook_contains_gradio_browser_ui_and_operator_only_actions
     }
 
 
-def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
+def test_all_fourteen_chat_completion_tools_are_explicitly_non_strict():
     from langchain_openai import ChatOpenAI
     from inventory_agent.tools import build_model_tools
 
@@ -586,7 +682,7 @@ def test_all_thirteen_chat_completion_tools_are_explicitly_non_strict():
     )
     bound = model.bind_tools(build_model_tools(object()), strict=False, parallel_tool_calls=False)
     definitions = bound.kwargs["tools"]
-    assert len(definitions) == 13
+    assert len(definitions) == 14
     assert bound.kwargs["parallel_tool_calls"] is False
     assert all(definition["type"] == "function" for definition in definitions)
     assert all(definition["function"]["strict"] is False for definition in definitions)

@@ -12,7 +12,7 @@ OUTPUT = ROOT / "notebooks" / "stage3_inventory_agent.ipynb"
 SOURCES = [
     ("domain.py — deterministic calculations", ROOT / "inventory_agent" / "domain.py"),
     ("service.py — Supabase RPC service", ROOT / "inventory_agent" / "service.py"),
-    ("tools.py — exactly 13 model tools", ROOT / "inventory_agent" / "tools.py"),
+    ("tools.py — approved model tools", ROOT / "inventory_agent" / "tools.py"),
     ("stage3.py — LangGraph runtime", ROOT / "inventory_agent" / "stage3.py"),
     ("gradio_ui.py — browser interface", ROOT / "inventory_agent" / "gradio_ui.py"),
 ]
@@ -366,7 +366,7 @@ This checks graph shape and the exact model tool allowlist without making anothe
     "order_total_cost", "plan_orders", "create_purchase_order", "send_purchase_order", "log_decision",
 }
 assert {tool.name for tool in RUNTIME["model_tools"]} == EXPECTED_MODEL_TOOLS
-assert len(RUNTIME["model_tools"]) == 13
+assert len(RUNTIME["model_tools"]) == 14
 assert set(GRAPH.get_graph().nodes) >= {"agent", "tools"}
 assert not ({"reset_scenario", "receive_due", "advance_demo_clock", "execute_sql"} & EXPECTED_MODEL_TOOLS)
 print("Graph and 13-tool boundary checks passed.")

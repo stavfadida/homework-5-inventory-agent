@@ -14,6 +14,7 @@ from .service import InventoryService
 
 Scenario = Literal["disruption", "anomaly", "consolidation", "budget", "injection"]
 _ACTIVE_SCENARIO: ContextVar[str | None] = ContextVar("inventory_active_scenario", default=None)
+_CANCEL_AUTHORIZED: ContextVar[bool] = ContextVar("inventory_cancel_authorized", default=False)
 
 
 @contextmanager
@@ -27,6 +28,16 @@ def scenario_context(scenario: str | None):
         yield
     finally:
         _ACTIVE_SCENARIO.reset(token)
+
+
+@contextmanager
+def cancellation_context(authorized: bool):
+    """Allow the cancellation tool only for an explicit current-turn request."""
+    token: Token[bool] = _CANCEL_AUTHORIZED.set(bool(authorized))
+    try:
+        yield
+    finally:
+        _CANCEL_AUTHORIZED.reset(token)
 
 
 class StrictInput(BaseModel):
@@ -101,6 +112,15 @@ class SendOrderInput(StrictInput):
     order_id: StrictStr
 
 
+class CancelOrderInput(StrictInput):
+    order_id: StrictStr = Field(
+        description="Exact order_id from the matching sent order. Use this tool only after the user explicitly requests cancellation in their current message.",
+    )
+    scenario: Scenario
+    message_id: StrictStr = Field(description="Exact ID of the validated supplier delay message.")
+    sku: StrictStr = Field(description="SKU named by the validated supplier delay message.")
+
+
 class DecisionInput(StrictInput):
     scenario: Scenario = Field(
         description="Exact active scenario key; do not substitute another allowed scenario.",
@@ -115,7 +135,7 @@ def _plain_lines(lines: list[CostLine]) -> list[dict[str, Any]]:
 
 
 def build_model_tools(service: InventoryService) -> list[StructuredTool]:
-    """Return exactly the 13 approved model-facing tools.
+    """Return the approved model-facing tools.
 
     No tool accepts a Supabase client/key, SQL, budget override, cumulative-cap
     override, price, ordering fee, shipping fee, or reset/clock/receipt request.
@@ -133,6 +153,7 @@ def build_model_tools(service: InventoryService) -> list[StructuredTool]:
         ("plan_orders", "Create an explainable urgency-first proposal for a named scenario using the shared remaining budget and evidence-based supplier lead times. This is a heuristic, not a global optimum.", ScenarioInput, lambda x: service.plan_orders(x.scenario)),
         ("create_purchase_order", "Create a validated draft through the database RPC. Prices, budget, MOQ, pack and cumulative caps are checked by SQL; no supplier order is sent.", CreateOrderInput, lambda x: service.create_purchase_order(x.scenario, x.supplier_id, _plain_lines(x.lines))),
         ("send_purchase_order", "Idempotently mark a draft as simulated-sent through the database RPC; this does not contact a real supplier.", SendOrderInput, lambda x: service.send_purchase_order(x.order_id)),
+        ("cancel_purchase_order", "Cancel the exact matching sent order only after the user explicitly requests cancellation in the current message. Supply the scenario, exact validated delay message ID, and SKU so the service can verify supplier and order matches. A supplier delay alone is not authorization.", CancelOrderInput, lambda x: service.cancel_purchase_order(x.order_id, user_authorized=_CANCEL_AUTHORIZED.get(), scenario=x.scenario, message_id=x.message_id, sku=x.sku)),
         ("log_decision", "Write an auditable scenario decision with evidence and rationale through the narrow database RPC.", DecisionInput, lambda x: service.log_decision(x.scenario, x.evidence, x.rationale, x.order_ids)),
     ]
     tools: list[StructuredTool] = []

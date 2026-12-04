@@ -217,6 +217,59 @@ def test_send_is_idempotent_and_due_order_is_received_on_clock_advance(stage1_te
         conn.close()
 
 
+def test_cancel_sent_order_releases_reservations_and_prevents_receipt(stage1_test_db):
+    import psycopg
+
+    conn = psycopg.connect(stage1_test_db)
+    try:
+        conn.execute("begin")
+        with conn.cursor() as cur:
+            cur.execute("set local role service_role")
+            cur.execute("select inventory_admin.reset_demo()")
+            cur.execute("update inventory.demo_state set shared_budget=560 where singleton")
+            cur.execute("update inventory.products set cumulative_cap_units=100 where sku='PAPER-A4'")
+
+            west_order = rpc(cur, "create_order_draft", "disruption", "west", "sent-west",
+                             [{"sku": "PAPER-A4", "quantity_units": 100}])
+            order_id = west_order["order_id"]
+            cur.execute("select inventory_api.send_simulated_order(%s)", (order_id,))
+            assert cur.fetchone()[0]["status"] == "sent"
+
+            # A sent order whose due date is today remains cancellable; the
+            # assignment does not impose an additional due-date restriction.
+            cur.execute("update inventory.purchase_orders set due_on=date '2026-03-01' where order_id=%s",
+                        (order_id,))
+            cur.execute("select order_id, scenario, supplier_id, message_supplier_id, status, sku "
+                        "from inventory_api.read_order_cancellation_details(%s, %s, %s)",
+                        (order_id, "disruption", "msg-disruption-north"))
+            assert cur.fetchall() == [(order_id, "disruption", "west", "north", "sent", "PAPER-A4")]
+
+            cur.execute("select inventory_api.cancel_simulated_order(%s)", (order_id,))
+            cancelled = cur.fetchone()[0]
+            assert cancelled == {
+                "order_id": order_id, "status": "cancelled",
+                "cancelled_on": "2026-03-01", "idempotent_replay": False,
+            }
+            cur.execute("select on_order_units from inventory_api.read_inventory() where sku='PAPER-A4'")
+            assert cur.fetchone()[0] == 0
+
+            # The cancelled West order no longer reserves the $560 budget or
+            # 100-unit cumulative SKU cap, so a North draft fits both limits.
+            replacement = rpc(cur, "create_order_draft", "disruption", "north", "replacement-north",
+                              [{"sku": "PAPER-A4", "quantity_units": 100}])
+            assert replacement["status"] == "draft"
+
+            cur.execute("select inventory_admin.advance_demo_clock(date '2026-03-04')")
+            cur.execute("select status, received_on from inventory.purchase_orders where order_id=%s",
+                        (order_id,))
+            assert cur.fetchone() == ("cancelled", None)
+            cur.execute("select on_hand_units from inventory.stock where sku='PAPER-A4'")
+            assert cur.fetchone()[0] == 100
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def test_clock_advance_records_seed_pattern_without_overwriting_seed_row(stage1_test_db):
     import psycopg
 
