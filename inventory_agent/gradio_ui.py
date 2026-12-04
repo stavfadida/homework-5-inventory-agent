@@ -10,6 +10,13 @@ from .service import SCENARIOS, _as_rows
 from .stage3 import run_turn, turn_config
 
 
+_TURN_FAILURE_NOTICE = (
+    "The agent could not complete this turn. Check the sanitized diagnostic in the notebook output. "
+    "You can send another message. If an order write may have started, inspect the current orders before retrying."
+)
+_STATUS_UNAVAILABLE = "Unavailable; check sanitized notebook output"
+
+
 def new_thread_id() -> str:
     """Return a fresh identifier for one scenario conversation."""
     return str(uuid.uuid4())
@@ -74,6 +81,28 @@ def _session_for_run(session: Any, run_id: str, scenario: str) -> tuple[dict[str
     return data, thread_id
 
 
+def _print_safe_ui_error(phase: str, exc: Exception) -> None:
+    """Log only the exception class; exception text can contain credentials."""
+    error_type = type(exc).__name__
+    if not error_type.isidentifier():
+        error_type = "Exception"
+    print(f"[Gradio UI error] phase={phase} exception_type={error_type}; detail omitted for safety.")
+
+
+def _turn_history_with_outcome(
+    before: list[dict[str, str]], after: list[dict[str, str]], prompt: str,
+) -> list[dict[str, str]]:
+    """Keep the submitted message visible even when the graph failed before checkpointing it."""
+    history = list(after)
+    current_turn = history[len(before):] if len(history) >= len(before) else history
+    if not any(item.get("role") == "user" and item.get("content") == prompt for item in current_turn):
+        history.append({"role": "user", "content": prompt})
+    last_user = max((i for i, item in enumerate(history) if item.get("role") == "user"), default=-1)
+    if not any(item.get("role") == "assistant" for item in history[last_user + 1:]):
+        history.append({"role": "assistant", "content": _TURN_FAILURE_NOTICE})
+    return history
+
+
 def build_gradio_ui(
     runtime: dict[str, Any],
     *,
@@ -115,18 +144,31 @@ def build_gradio_ui(
         if not text:
             session, _, history, today, budget, orders, thread_label = restore_session(saved, selected)
             return history, "", session, today, budget, orders, thread_label
-        current = service._get_state()
-        session, thread_id = _session_for_run(saved, str(current["run_id"]), selected)
-        run_turn(graph, text, thread_id, scenario=selected)
-        history = checkpoint_history(graph, thread_id)
-        last_user = max((i for i, item in enumerate(history) if item["role"] == "user"), default=-1)
-        if not any(item["role"] == "assistant" for item in history[last_user + 1:]):
-            history.append({
-                "role": "assistant",
-                "content": "The agent turn ended without a response. Check the sanitized diagnostic in the notebook output.",
-            })
-        today, budget, orders = snapshot(selected)
-        return history, "", session, today, budget, orders, f"Thread ID: {thread_id}"
+        session = dict(saved) if isinstance(saved, dict) else {}
+        thread_id = ""
+        history_before: list[dict[str, str]] = []
+        try:
+            current = service._get_state()
+            session, thread_id = _session_for_run(saved, str(current["run_id"]), selected)
+            history_before = checkpoint_history(graph, thread_id)
+            run_turn(graph, text, thread_id, scenario=selected)
+        except Exception as exc:
+            _print_safe_ui_error("agent turn", exc)
+
+        try:
+            history = checkpoint_history(graph, thread_id) if thread_id else []
+        except Exception as exc:
+            _print_safe_ui_error("conversation restore", exc)
+            history = history_before
+        history = _turn_history_with_outcome(history_before, history, text)
+
+        try:
+            today, budget, orders = snapshot(selected)
+        except Exception as exc:
+            _print_safe_ui_error("simulation status refresh", exc)
+            today, budget, orders = _STATUS_UNAVAILABLE, _STATUS_UNAVAILABLE, []
+        thread_label = f"Thread ID: {thread_id}" if thread_id else "Thread ID unavailable"
+        return history, "", session, today, budget, orders, thread_label
 
     def reset_selected(scenario: str, saved: Any) -> tuple[Any, ...]:
         try:

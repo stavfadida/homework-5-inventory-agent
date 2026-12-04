@@ -213,6 +213,91 @@ def test_gradio_callbacks_use_existing_graph_and_operator_only_controls(monkeypa
     assert orders == []
 
 
+def test_failed_agent_turn_keeps_prompt_visible_and_send_can_continue(monkeypatch, capsys):
+    fake_gradio = FakeGradio()
+    monkeypatch.setitem(sys.modules, "gradio", fake_gradio)
+    graph = FakeGraph()
+    service = FakeService()
+    calls = []
+
+    def flaky_run_turn(existing_graph, prompt, thread_id, *, scenario):
+        assert existing_graph is graph
+        calls.append((prompt, thread_id, scenario))
+        if len(calls) == 1:
+            # run_turn reports graph failures to notebook output and returns partial updates.
+            print("[run error] sanitized diagnostic")
+            return []
+        graph.messages.extend([Message("human", prompt), Message("ai", "Agent reply.")])
+        return [{"agent": {"messages": [graph.messages[-1]]}}]
+
+    monkeypatch.setattr(gradio_ui, "run_turn", flaky_run_turn)
+    demo = gradio_ui.build_gradio_ui(
+        {"graph": graph, "service": service},
+        reset_demo=lambda _scenario: None,
+        advance_clock=lambda _date: None,
+    )
+    session, *_ = demo.load_event({"run_id": "", "scenario": "disruption", "threads": {}})
+    send = next(c for c in demo.components if c.label == "Send").events["click"]
+
+    failed_history, cleared, session, *_ = send("Check the delay.", "disruption", session)
+    assert failed_history[-2:] == [
+        {"role": "user", "content": "Check the delay."},
+        {"role": "assistant", "content": gradio_ui._TURN_FAILURE_NOTICE},
+    ]
+    assert cleared == ""
+
+    normal_history, cleared, session, *_ = send("Check the stock.", "disruption", session)
+    assert normal_history[-2:] == [
+        {"role": "user", "content": "Check the stock."},
+        {"role": "assistant", "content": "Agent reply."},
+    ]
+    assert cleared == ""
+
+    cancellation = "Please cancel the matching sent order using the validated delay message."
+    cancellation_history, _cleared, _session, *_ = send(cancellation, "disruption", session)
+    assert calls[-1] == (cancellation, calls[0][1], "disruption")
+    assert cancellation_history[-2] == {"role": "user", "content": cancellation}
+    assert "sanitized diagnostic" in capsys.readouterr().out
+
+
+def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch, capsys):
+    fake_gradio = FakeGradio()
+    monkeypatch.setitem(sys.modules, "gradio", fake_gradio)
+    graph = FakeGraph()
+    service = FakeService()
+
+    def failing_run_turn(_graph, _prompt, _thread_id, *, scenario):
+        assert scenario == "disruption"
+        raise RuntimeError("OPENAI_API_KEY=synthetic-secret postgresql://user:password@host/db")
+
+    monkeypatch.setattr(gradio_ui, "run_turn", failing_run_turn)
+    demo = gradio_ui.build_gradio_ui(
+        {"graph": graph, "service": service},
+        reset_demo=lambda _scenario: None,
+        advance_clock=lambda _date: None,
+    )
+    session, *_ = demo.load_event({"run_id": "", "scenario": "disruption", "threads": {}})
+    send = next(c for c in demo.components if c.label == "Send").events["click"]
+
+    history, cleared, _session, today, budget, orders, thread_label = send(
+        "Read the current paper status.", "disruption", session
+    )
+
+    assert history[-2:] == [
+        {"role": "user", "content": "Read the current paper status."},
+        {"role": "assistant", "content": gradio_ui._TURN_FAILURE_NOTICE},
+    ]
+    assert cleared == ""
+    assert today == "2026-03-01"
+    assert budget == "USD 19,874.50"
+    assert orders == service.orders
+    assert thread_label.startswith("Thread ID:")
+    output = capsys.readouterr().out
+    assert "phase=agent turn exception_type=RuntimeError" in output
+    for secret in ("synthetic-secret", "postgresql://", "password@host", "OPENAI_API_KEY="):
+        assert secret not in output
+
+
 def test_gradio_633_builds_the_ui_with_real_components():
     gradio = pytest.importorskip("gradio")
     from importlib.metadata import version
