@@ -418,10 +418,6 @@ def _user_explicitly_requested_cancellation(prompt: str) -> bool:
     text = " ".join(str(prompt).casefold().split())
     if not text:
         return False
-    if re.search(r"\b(?:don't|do not|never|without|not)\b.{0,60}\b(?:cancel|cancell\w*)\b", text):
-        return False
-    if re.search(r"\b(?:if|unless|whether|maybe|perhaps)\b.{0,60}\b(?:cancel|cancell\w*)\b", text):
-        return False
     english = (
         r"(?:^|[.!?]\s+|,\s*)(?:please\s+)?cancel\s+(?:(?:the|this|that)\s+)?"
         r"(?:(?:sent|purchase)\s+)?order\b",
@@ -435,9 +431,30 @@ def _user_explicitly_requested_cancellation(prompt: str) -> bool:
         r"(?:^|[.!?]\s+|,\s*)(?:אנא\s+)?(?:בטל|בטלי|בטלו)\s+(?:את\s+)?(?:ההזמנה|הזמנת\s+הרכש)\b",
         r"\bאני\s+(?:מאשר|מאשרת|מאשרים|מאשרות)\s+(?:את\s+)?(?:הביטול|לבטל)\b",
     )
-    if re.search(r"\b(?:אל\s+תבטל|אל\s+תבטלי|אל\s+תבטלו|לא\s+לבטל)\b", text):
+    positive_patterns = (*english, *hebrew)
+    positive_positions = [
+        match.start()
+        for pattern in positive_patterns
+        for match in re.finditer(pattern, text)
+    ]
+    if not positive_positions:
         return False
-    return any(re.search(pattern, text) for pattern in (*english, *hebrew))
+
+    # Match actual prohibitions/conditional instructions, rather than any
+    # occurrence of "not" near "cancellation" (e.g. "did not recognize the
+    # explicit cancellation request"). If a prompt contains conflicting
+    # directions, the last clear cancellation intent wins conservatively.
+    negative_patterns = (
+        r"\b(?:don't|do not|never)\s+(?:(?:ever|automatically)\s+)?cancel\b",
+        r"\b(?:if|unless|whether|maybe|perhaps)\b.{0,60}\b(?:cancel|cancell\w*)\b",
+        r"\b(?:אל\s+תבטל|אל\s+תבטלי|אל\s+תבטלו|לא\s+לבטל)\b",
+    )
+    negative_positions = [
+        match.start()
+        for pattern in negative_patterns
+        for match in re.finditer(pattern, text)
+    ]
+    return max(positive_positions) > max(negative_positions, default=-1)
 
 
 def turn_config(thread_id: str) -> dict[str, Any]:

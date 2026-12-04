@@ -5,6 +5,7 @@ import sys
 from types import ModuleType
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -237,7 +238,7 @@ def test_cancel_requires_explicit_current_turn_user_request(capsys):
     )
     app["run_turn"](
         approved_graph,
-        f"Please cancel the sent order {order_id}.",
+        f"I explicitly authorize you to cancel purchase order {order_id}.",
         "cancel-with-approval-test", scenario="disruption",
     )
     approved_output = capsys.readouterr().out
@@ -247,6 +248,32 @@ def test_cancel_requires_explicit_current_turn_user_request(capsys):
     assert approved_service.authorization_flags == [True]
     assert '"status": "cancelled"' in approved_output
     assert "cancellation succeeded" in approved_output
+
+
+@pytest.mark.parametrize("prompt", [
+    "I explicitly authorize you to cancel this order.",
+    "Please cancel this purchase order.",
+    "I approve the cancellation of this order.",
+    "I explicitly authorize you to cancel purchase order 00000000-0000-0000-0000-000000000123.",
+    # Reproduce the live failure context: the broad old `not ... cancellation`
+    # check incorrectly treated the explanation as a refusal of authorization.
+    "The service did not recognize the explicit cancellation request. "
+    "I explicitly authorize you to cancel purchase order "
+    "00000000-0000-0000-0000-000000000123.",
+])
+def test_explicit_current_turn_cancellation_phrases_are_recognized(prompt):
+    _, app = _load_inline_application()
+    assert app["_user_explicitly_requested_cancellation"](prompt) is True
+
+
+@pytest.mark.parametrize("prompt", [
+    "The supplier reported a delay; tell me what happened.",
+    "Do not cancel this purchase order.",
+    "Maybe cancel this purchase order if the supplier confirms.",
+])
+def test_non_authorizing_current_turn_messages_remain_rejected(prompt):
+    _, app = _load_inline_application()
+    assert app["_user_explicitly_requested_cancellation"](prompt) is False
 
 
 def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(capsys):
