@@ -154,7 +154,7 @@ def test_gradio_callbacks_use_existing_graph_and_operator_only_controls(monkeypa
     runtime = {"graph": graph, "service": service}
     calls = []
 
-    def fake_run_turn(existing_graph, prompt, thread_id, *, scenario):
+    def fake_run_turn(existing_graph, prompt, thread_id, *, scenario, diagnostics=None):
         assert existing_graph is graph
         calls.append((prompt, thread_id, scenario))
         graph.messages.extend([Message("human", prompt), Message("ai", "Agent reply.")])
@@ -182,7 +182,7 @@ def test_gradio_callbacks_use_existing_graph_and_operator_only_controls(monkeypa
     assert orders == service.orders
 
     components = {component.label: component for component in demo.components if component.label}
-    chat_history, cleared_message, session, today, budget, orders, _label = components["Send"].events[
+    chat_history, cleared_message, session, today, budget, orders, _label, _diagnostics = components["Send"].events[
         "click"
     ]("Check the paper stock.", "disruption", session)
     assert calls[0][0] == "Check the paper stock."
@@ -223,12 +223,17 @@ def test_failed_agent_turn_keeps_prompt_visible_and_send_can_continue(monkeypatc
     service = FakeService()
     calls = []
 
-    def flaky_run_turn(existing_graph, prompt, thread_id, *, scenario):
+    def flaky_run_turn(existing_graph, prompt, thread_id, *, scenario, diagnostics=None):
         assert existing_graph is graph
         calls.append((prompt, thread_id, scenario))
         if len(calls) == 1:
             # run_turn reports graph failures to notebook output and returns partial updates.
             print("[run error] sanitized diagnostic")
+            diagnostics.update({
+                "execution_stage": "model invocation",
+                "exception_type": "RuntimeError",
+                "safe_error_description": "Runtime failure; details withheld.",
+            })
             return []
         graph.messages.extend([Message("human", prompt), Message("ai", "Agent reply.")])
         return [{"agent": {"messages": [graph.messages[-1]]}}]
@@ -332,12 +337,17 @@ def test_exact_live_cancellation_authorization_reaches_tool_through_gradio(monke
     # Gradio runs synchronous callbacks in a worker thread; LangGraph then
     # dispatches graph nodes/tools through its own executor boundary.
     with ThreadPoolExecutor(max_workers=1) as executor:
-        history, _cleared, _session, *_ = executor.submit(
+        result = executor.submit(
             send.events["click"], exact_prompt, "disruption", session,
         ).result()
+    history, _cleared, _session, *_rest, diagnostics = result
 
     assert model.seen_user_prompt == exact_prompt
     assert service.authorization == [(order_id, True, "disruption", message_id)]
+    assert diagnostics["authorization_detected"] is True
+    assert diagnostics["cancellation_tool_reached"] is True
+    assert diagnostics["tool_context_authorized"] is True
+    assert diagnostics["execution_stage"] == "turn completed"
     diagnostic = capsys.readouterr().out
     assert "[cancel auth diagnostic] run_turn_detected=true" in diagnostic
     assert "[cancel auth diagnostic] tool_context_authorized=true" in diagnostic
@@ -353,7 +363,7 @@ def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch,
     graph = FakeGraph()
     service = FakeService()
 
-    def failing_run_turn(_graph, _prompt, _thread_id, *, scenario):
+    def failing_run_turn(_graph, _prompt, _thread_id, *, scenario, diagnostics=None):
         assert scenario == "disruption"
         raise RuntimeError("OPENAI_API_KEY=synthetic-secret postgresql://user:password@host/db")
 
@@ -366,7 +376,7 @@ def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch,
     session, *_ = demo.load_event({"run_id": "", "scenario": "disruption", "threads": {}})
     send = next(c for c in demo.components if c.label == "Send").events["click"]
 
-    history, cleared, _session, today, budget, orders, thread_label = send(
+    history, cleared, _session, today, budget, orders, thread_label, diagnostics = send(
         "Read the current paper status.", "disruption", session
     )
 
@@ -379,6 +389,14 @@ def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch,
     assert budget == "USD 19,874.50"
     assert orders == service.orders
     assert thread_label.startswith("Thread ID:")
+    assert diagnostics == {
+        "authorization_detected": None,
+        "cancellation_tool_reached": False,
+        "tool_context_authorized": None,
+        "execution_stage": "Gradio callback or run_turn setup",
+        "exception_type": "RuntimeError",
+        "safe_error_description": "An unexpected error occurred; details are withheld.",
+    }
     output = capsys.readouterr().out
     assert "phase=agent turn exception_type=RuntimeError" in output
     for secret in ("synthetic-secret", "postgresql://", "password@host", "OPENAI_API_KEY="):

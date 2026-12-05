@@ -7,14 +7,34 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from .service import SCENARIOS, _as_rows
-from .stage3 import run_turn, turn_config
+from .stage3 import _safe_diagnostic_error, run_turn, turn_config
 
 
 _TURN_FAILURE_NOTICE = (
-    "The agent could not complete this turn. Check the sanitized diagnostic in the notebook output. "
+    "The agent could not complete this turn. See Temporary diagnostics below. "
     "You can send another message. If an order write may have started, inspect the current orders before retrying."
 )
 _STATUS_UNAVAILABLE = "Unavailable; check sanitized notebook output"
+
+
+def _new_turn_diagnostics() -> dict[str, Any]:
+    return {
+        "authorization_detected": None,
+        "cancellation_tool_reached": False,
+        "tool_context_authorized": None,
+        "execution_stage": "not started",
+        "exception_type": None,
+        "safe_error_description": "No failure reported.",
+    }
+
+
+def _record_ui_failure(diagnostics: dict[str, Any], stage: str, exc: Exception) -> None:
+    safe_type, safe_description = _safe_diagnostic_error(exc)
+    diagnostics.update({
+        "execution_stage": stage,
+        "exception_type": safe_type,
+        "safe_error_description": safe_description,
+    })
 
 
 def new_thread_id() -> str:
@@ -141,9 +161,11 @@ def build_gradio_ui(
 
     def submit_message(message: str, selected: str, saved: Any) -> tuple[Any, ...]:
         text = (message or "").strip()
+        diagnostics = _new_turn_diagnostics()
         if not text:
             session, _, history, today, budget, orders, thread_label = restore_session(saved, selected)
-            return history, "", session, today, budget, orders, thread_label
+            diagnostics["execution_stage"] = "no message submitted"
+            return history, "", session, today, budget, orders, thread_label, diagnostics
         session = dict(saved) if isinstance(saved, dict) else {}
         thread_id = ""
         history_before: list[dict[str, str]] = []
@@ -151,13 +173,19 @@ def build_gradio_ui(
             current = service._get_state()
             session, thread_id = _session_for_run(saved, str(current["run_id"]), selected)
             history_before = checkpoint_history(graph, thread_id)
-            run_turn(graph, text, thread_id, scenario=selected)
+            run_turn(graph, text, thread_id, scenario=selected, diagnostics=diagnostics)
         except Exception as exc:
+            _record_ui_failure(diagnostics, "Gradio callback or run_turn setup", exc)
             _print_safe_ui_error("agent turn", exc)
+        if diagnostics["exception_type"] is None and diagnostics["execution_stage"] in {
+            "not started", "run_turn input validation",
+        }:
+            diagnostics["execution_stage"] = "turn completed"
 
         try:
             history = checkpoint_history(graph, thread_id) if thread_id else []
         except Exception as exc:
+            _record_ui_failure(diagnostics, "conversation restore", exc)
             _print_safe_ui_error("conversation restore", exc)
             history = history_before
         history = _turn_history_with_outcome(history_before, history, text)
@@ -165,10 +193,11 @@ def build_gradio_ui(
         try:
             today, budget, orders = snapshot(selected)
         except Exception as exc:
+            _record_ui_failure(diagnostics, "simulation status refresh", exc)
             _print_safe_ui_error("simulation status refresh", exc)
             today, budget, orders = _STATUS_UNAVAILABLE, _STATUS_UNAVAILABLE, []
         thread_label = f"Thread ID: {thread_id}" if thread_id else "Thread ID unavailable"
-        return history, "", session, today, budget, orders, thread_label
+        return history, "", session, today, budget, orders, thread_label, diagnostics
 
     def reset_selected(scenario: str, saved: Any) -> tuple[Any, ...]:
         try:
@@ -205,6 +234,9 @@ def build_gradio_ui(
         simulated_date = gr.Textbox(label="Simulated date", interactive=False)
         remaining_budget = gr.Textbox(label="Remaining budget", interactive=False)
         orders = gr.JSON(label="Orders in the current run and scenario")
+        diagnostics_panel = gr.JSON(
+            label="Temporary diagnostics", value=_new_turn_diagnostics(),
+        )
         gr.Markdown("Reset uses the existing shared demo reset, which restores the common run data for all scenarios.")
         reset = gr.Button("Reset selected scenario", variant="stop")
         new_date = gr.Textbox(label="Advance simulated clock to (YYYY-MM-DD)")
@@ -223,12 +255,12 @@ def build_gradio_ui(
         send.click(
             submit_message,
             inputs=[message, scenario, browser_session],
-            outputs=[chatbot, message, browser_session, simulated_date, remaining_budget, orders, thread_label],
+            outputs=[chatbot, message, browser_session, simulated_date, remaining_budget, orders, thread_label, diagnostics_panel],
         )
         message.submit(
             submit_message,
             inputs=[message, scenario, browser_session],
-            outputs=[chatbot, message, browser_session, simulated_date, remaining_budget, orders, thread_label],
+            outputs=[chatbot, message, browser_session, simulated_date, remaining_budget, orders, thread_label, diagnostics_panel],
         )
         reset.click(
             reset_selected,

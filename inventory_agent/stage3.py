@@ -20,7 +20,9 @@ from supabase import ClientOptions, create_client
 
 from .domain import InventoryError
 from .service import SCENARIOS, InventoryService
-from .tools import build_model_tools, cancellation_context, scenario_context
+from .tools import (
+    _record_tool_failure, build_model_tools, cancellation_context, scenario_context,
+)
 
 MAX_STEPS = 30
 EXPECTED_CHECKPOINT_VERSIONS = list(range(10))
@@ -259,6 +261,35 @@ def _execution_progress(updates: list[dict[str, Any]]) -> tuple[int, int, str]:
     return requested, received, phase
 
 
+def _safe_diagnostic_error(exc: Exception) -> tuple[str, str]:
+    """Return a safe exception class and fixed description without raw messages."""
+    name = type(exc).__name__
+    safe_type = name if name.isascii() and name.isidentifier() and len(name) <= 64 else "Exception"
+    if isinstance(exc, InventoryError):
+        description = "The inventory service rejected a request; details are withheld."
+    elif isinstance(exc, _ToolTransportFailure):
+        description = "Tool transport failed; a remote write outcome may be unknown."
+    elif isinstance(exc, httpx.TransportError):
+        description = "A network transport failed; details are withheld."
+    elif isinstance(exc, TimeoutError):
+        description = "The operation timed out; details are withheld."
+    else:
+        details = _safe_api_error_details(exc)
+        if details["status"] in {"401", "403"}:
+            description = "The model provider rejected authentication or permissions."
+        elif details["status"] == "429" or details["code"] in {
+            "rate_limit_exceeded", "insufficient_quota",
+        }:
+            description = "The model provider rate or quota limit was reached."
+        elif details["status"].startswith("5"):
+            description = "The model provider returned a server error."
+        elif details["error_type"] != "unknown" or details["code"] != "unknown":
+            description = "The model provider rejected the request; details are withheld."
+        else:
+            description = "An unexpected error occurred; details are withheld."
+    return safe_type, description
+
+
 class _ToolTransportFailure(Exception):
     """Safe marker for a transport failure whose remote completion is unknown."""
 
@@ -294,12 +325,15 @@ def _logged_tools(tools: list[StructuredTool]) -> list[StructuredTool]:
                 try:
                     result = source.invoke(kwargs)
                 except InventoryError as exc:
+                    _record_tool_failure(exc)
                     print(f"[tool result] {source.name}: inventory request rejected")
                     raise
                 except httpx.TransportError as exc:
+                    _record_tool_failure(exc, transport=True)
                     print(f"[tool result] {source.name}: transport failure; completion may be unknown")
                     raise _ToolTransportFailure(source.name) from None
                 except Exception as exc:
+                    _record_tool_failure(exc)
                     print(f"[tool result] {source.name}: ERROR {type(exc).__name__}; details withheld")
                     raise
                 print(f"[tool result] {source.name}: {_jsonable(result)}")
@@ -371,9 +405,19 @@ def build_inventory_graph(service: InventoryService, model: Any, checkpointer: A
 
 
 def run_turn(
-    graph: Any, prompt: str, thread_id: str, *, scenario: str | None = None
+    graph: Any, prompt: str, thread_id: str, *, scenario: str | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run a turn on an explicit persistent thread ID with a 30-step cap."""
+    if diagnostics is not None:
+        diagnostics.update({
+            "authorization_detected": None,
+            "cancellation_tool_reached": False,
+            "tool_context_authorized": None,
+            "execution_stage": "run_turn input validation",
+            "exception_type": None,
+            "safe_error_description": "No failure reported.",
+        })
     if not thread_id or not thread_id.strip():
         raise ValueError("Supply an explicit unique thread_id.")
     if scenario is not None and scenario not in SCENARIOS:
@@ -390,16 +434,39 @@ def run_turn(
         )))
     messages.append(("user", prompt))
     try:
+        if diagnostics is not None:
+            diagnostics["execution_stage"] = "cancellation authorization detection"
         cancellation_authorized = _user_explicitly_requested_cancellation(prompt)
+        if diagnostics is not None:
+            diagnostics["authorization_detected"] = cancellation_authorized
+            diagnostics["execution_stage"] = "model invocation"
         print(
             "[cancel auth diagnostic] run_turn_detected="
             f"{str(cancellation_authorized).lower()}"
         )
-        with scenario_context(scenario), cancellation_context(cancellation_authorized):
+        with scenario_context(scenario), cancellation_context(cancellation_authorized, diagnostics):
             for update in graph.stream({"messages": messages}, config, stream_mode="updates"):
                 updates.append(update)
+                if diagnostics is not None:
+                    if "agent" in update:
+                        delta = update.get("agent")
+                        model_messages = delta.get("messages", ()) if isinstance(delta, Mapping) else ()
+                        diagnostics["execution_stage"] = (
+                            "tool execution" if any(getattr(item, "tool_calls", ()) for item in model_messages)
+                            else "agent response"
+                        )
+                    elif "tools" in update:
+                        diagnostics["execution_stage"] = "tool result processing"
+        if diagnostics is not None and diagnostics["exception_type"] is None:
+            diagnostics["execution_stage"] = "turn completed"
     except Exception as exc:
         details = _safe_api_error_details(exc)
+        safe_type, safe_description = _safe_diagnostic_error(exc)
+        if diagnostics is not None:
+            diagnostics.update({
+                "exception_type": safe_type,
+                "safe_error_description": safe_description,
+            })
         requested, received, phase = _execution_progress(updates)
         print(
             "\n[run error] Graph execution stopped: "

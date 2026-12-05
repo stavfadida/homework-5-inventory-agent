@@ -15,6 +15,9 @@ from .service import InventoryService
 Scenario = Literal["disruption", "anomaly", "consolidation", "budget", "injection"]
 _ACTIVE_SCENARIO: ContextVar[str | None] = ContextVar("inventory_active_scenario", default=None)
 _CANCEL_AUTHORIZED: ContextVar[bool] = ContextVar("inventory_cancel_authorized", default=False)
+_TURN_DIAGNOSTICS: ContextVar[dict[str, Any] | None] = ContextVar(
+    "inventory_turn_diagnostics", default=None
+)
 
 
 @contextmanager
@@ -31,18 +34,46 @@ def scenario_context(scenario: str | None):
 
 
 @contextmanager
-def cancellation_context(authorized: bool):
+def cancellation_context(
+    authorized: bool, diagnostics: dict[str, Any] | None = None,
+):
     """Allow the cancellation tool only for an explicit current-turn request."""
     token: Token[bool] = _CANCEL_AUTHORIZED.set(bool(authorized))
+    diagnostic_token: Token[dict[str, Any] | None] = _TURN_DIAGNOSTICS.set(diagnostics)
     try:
         yield
     finally:
+        _TURN_DIAGNOSTICS.reset(diagnostic_token)
         _CANCEL_AUTHORIZED.reset(token)
+
+
+def _record_tool_failure(exc: Exception, *, transport: bool = False) -> None:
+    """Record only safe error metadata in the current turn's private diagnostics."""
+    diagnostics = _TURN_DIAGNOSTICS.get()
+    if diagnostics is None:
+        return
+    name = type(exc).__name__
+    safe_type = name if name.isascii() and name.isidentifier() and len(name) <= 64 else "Exception"
+    if transport:
+        description = "Tool transport failed; a remote write outcome may be unknown."
+    elif isinstance(exc, InventoryError):
+        description = "The inventory service rejected a tool request; details are withheld."
+    else:
+        description = "Tool execution failed; details are withheld."
+    diagnostics.update({
+        "execution_stage": "tool execution",
+        "exception_type": safe_type,
+        "safe_error_description": description,
+    })
 
 
 def _current_turn_cancellation_authorized() -> bool:
     """Read the private current-turn guard and emit a secret-free diagnostic."""
     authorized = _CANCEL_AUTHORIZED.get()
+    diagnostics = _TURN_DIAGNOSTICS.get()
+    if diagnostics is not None:
+        diagnostics["cancellation_tool_reached"] = True
+        diagnostics["tool_context_authorized"] = authorized
     print(f"[cancel auth diagnostic] tool_context_authorized={str(authorized).lower()}")
     return authorized
 

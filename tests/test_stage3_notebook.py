@@ -2,6 +2,7 @@
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 from pathlib import Path
 
@@ -274,6 +275,149 @@ def test_explicit_current_turn_cancellation_phrases_are_recognized(prompt):
 def test_non_authorizing_current_turn_messages_remain_rejected(prompt):
     _, app = _load_inline_application()
     assert app["_user_explicitly_requested_cancellation"](prompt) is False
+
+
+def test_generated_notebook_preserves_cancel_authorization_across_ui_and_graph_threads(
+    monkeypatch, capsys,
+):
+    _, app = _load_inline_application()
+    prompt = (
+        "I explicitly authorize you to cancel purchase order "
+        "b1ac55e5-fb86-4bf2-a17f-8721cbfe9b90. The matching validated supplier "
+        "delay message is msg-random-20260313-931286b2. Please use the "
+        "cancel_purchase_order tool to cancel this exact order."
+    )
+    order_id = "b1ac55e5-fb86-4bf2-a17f-8721cbfe9b90"
+    message_id = "msg-random-20260313-931286b2"
+
+    class CancellationService(app["InventoryService"]):
+        def __init__(self):
+            self.authorization = []
+
+        def _get_state(self):
+            return {"run_id": "run-1", "simulated_date": "2026-03-13",
+                    "currency": "USD", "shared_budget": "20000", "budget_reserved": "0"}
+
+        def _rpc(self, name, params):
+            if name == "read_purchase_orders":
+                return []
+            if name == "read_supplier_messages":
+                assert params == {"p_scenario": "disruption"}
+                return [{"message_id": message_id, "supplier_name": "West Supply Co.",
+                         "message_body": "Delivery delay notice for SKU PAPER-A4: lead time from 3 days to 10 days."}]
+            if name == "read_order_cancellation_details":
+                assert params == {"p_order_id": order_id, "p_scenario": "disruption",
+                                  "p_message_id": message_id}
+                return [{"order_id": order_id, "scenario": "disruption", "supplier_id": "west",
+                         "message_supplier_id": "west", "status": "sent", "sku": "PAPER-A4"}]
+            if name == "read_supplier_options":
+                assert params == {"p_sku": "PAPER-A4"}
+                return [{"supplier_id": "west", "supplier_name": "West Supply Co.",
+                         "lead_days": 3,
+                         "price_breaks": [{"minimum_units": 1, "unit_price": "5.00"}]}]
+            if name == "cancel_simulated_order":
+                assert params == {"p_order_id": order_id}
+                return {"order_id": order_id, "status": "cancelled"}
+            raise AssertionError(f"Unexpected RPC {name}")
+
+        def cancel_purchase_order(
+            self, requested_order_id, *, user_authorized=False, scenario=None,
+            message_id=None,
+        ):
+            self.authorization.append((
+                requested_order_id, user_authorized, scenario, message_id,
+            ))
+            return super().cancel_purchase_order(
+                requested_order_id, user_authorized=user_authorized,
+                scenario=scenario, message_id=message_id,
+            )
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+            self.received_prompt = None
+
+        def bind_tools(self, _tools, **_kwargs):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                user = next(message for message in messages if getattr(message, "type", None) == "human")
+                self.received_prompt = user.content
+                return AIMessage(content="", tool_calls=[{
+                    "name": "cancel_purchase_order",
+                    "args": {"order_id": order_id, "scenario": "disruption",
+                             "message_id": message_id},
+                    "id": "inline-live-cancel", "type": "tool_call",
+                }])
+            return AIMessage(content="Cancellation request processed.")
+
+    class Component:
+        def __init__(self, demo, label=None, **_kwargs):
+            self.label, self.events = label, {}
+            demo.components.append(self)
+
+        def click(self, fn, **_kwargs):
+            self.events["click"] = fn
+
+        def submit(self, fn, **_kwargs):
+            self.events["submit"] = fn
+
+        def change(self, fn, **_kwargs):
+            self.events["change"] = fn
+
+    class Blocks:
+        def __init__(self, fake, **_kwargs):
+            self.fake, self.components, self.load_event = fake, [], None
+
+        def __enter__(self):
+            self.fake.current = self
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def load(self, fn, **_kwargs):
+            self.load_event = fn
+
+    class FakeGradio(ModuleType):
+        def __init__(self):
+            super().__init__("gradio")
+            self.current = None
+            self.Blocks = lambda **kwargs: Blocks(self, **kwargs)
+            self.Error = RuntimeError
+            for name in ("Markdown", "Dropdown", "Chatbot", "Textbox", "Button", "JSON"):
+                setattr(self, name, self._component)
+            self.BrowserState = lambda value=None, **_kwargs: Component(
+                self.current, value=value,
+            )
+
+        def _component(self, *args, **kwargs):
+            label = kwargs.pop("label", args[0] if args else None)
+            return Component(self.current, label=label, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "gradio", FakeGradio())
+    service, model = CancellationService(), Model()
+    graph, _tools = app["build_inventory_graph"](service, model, MemorySaver())
+    demo = app["build_gradio_ui"](
+        {"graph": graph, "service": service},
+        reset_demo=lambda _scenario: None,
+        advance_clock=lambda _date: None,
+    )
+    session, *_ = demo.load_event({"run_id": "", "scenario": "disruption", "threads": {}})
+    send = next(component for component in demo.components if component.label == "Send")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        history, _cleared, _session, *_ = executor.submit(
+            send.events["click"], prompt, "disruption", session,
+        ).result()
+
+    diagnostic = capsys.readouterr().out
+    assert model.received_prompt == prompt
+    assert service.authorization == [(order_id, True, "disruption", message_id)]
+    assert "[cancel auth diagnostic] run_turn_detected=true" in diagnostic
+    assert "[cancel auth diagnostic] tool_context_authorized=true" in diagnostic
+    assert history[-2] == {"role": "user", "content": prompt}
 
 
 def test_inventory_error_returns_correlated_tool_message_and_agent_recovers(capsys):
@@ -807,7 +951,12 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
             yield {"tools": {"messages": ["result returned"]}}
             raise FakeAPIError("provider error")
 
-    app["run_turn"](FailingGraph(), "Inspect stock.", "sanitized-error-test")
+    diagnostics = {}
+    app["run_turn"](
+        FailingGraph(),
+        "I explicitly authorize you to cancel purchase order 00000000-0000-0000-0000-000000000123.",
+        "sanitized-error-test", diagnostics=diagnostics,
+    )
     output = capsys.readouterr().out
     assert "exception_type=FakeAPIError status=400 error_type=invalid_request_error code=invalid_request_error param=reasoning_effort" in output
     for secret_or_message in (
@@ -819,6 +968,12 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
     assert "phase=after 1 tool result(s)" in output
     assert "tool_calls_requested=1" in output
     assert "tool_results_received=1" in output
+    assert diagnostics["authorization_detected"] is True
+    assert diagnostics["cancellation_tool_reached"] is False
+    assert diagnostics["tool_context_authorized"] is None
+    assert diagnostics["execution_stage"] == "tool result processing"
+    assert diagnostics["exception_type"] == "FakeAPIError"
+    assert diagnostics["safe_error_description"] == "The model provider rejected the request; details are withheld."
 
 
 def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
