@@ -217,15 +217,23 @@ def _safe_api_error_details(exc: Exception) -> dict[str, str]:
         "logprobs", "top_logprobs",
     }
     safe_error_type = str(error_type) if isinstance(error_type, str) and error_type in safe_types else "unknown"
-    safe_code = str(code) if isinstance(code, str) and code in safe_codes else "unknown"
+    # PostgREST exposes PostgreSQL SQLSTATEs (for example 23514) on APIError.
+    # They are safe machine-readable diagnostics; arbitrary provider text is not.
+    safe_code = (
+        str(code) if isinstance(code, str) and (
+            code in safe_codes or re.fullmatch(r"[0-9A-Z]{5}|PGRST[0-9]{3}", code)
+        ) else "unknown"
+    )
     safe_param = "unknown"
     if isinstance(param, str):
         if param in safe_params:
             safe_param = param
         elif re.fullmatch(r"tools\[\d{1,3}\]\.function\.parameters(?:\.properties\.[A-Za-z0-9_.-]{1,80})?", param):
             safe_param = param
-    provider_message = error_body.get("message")
-    if not isinstance(provider_message, str):
+    # Only known model-provider error envelopes can contribute a display
+    # message. Database APIError details may contain row data, so keep them out.
+    provider_message = error_body.get("message") if safe_error_type != "unknown" else None
+    if not isinstance(provider_message, str) and safe_error_type != "unknown":
         provider_message = getattr(exc, "message", None)
     safe_message = _sanitize_provider_message(provider_message) if isinstance(provider_message, str) else "unavailable"
     return {
@@ -275,7 +283,15 @@ def _safe_diagnostic_error(exc: Exception) -> tuple[str, str]:
         description = "The operation timed out; details are withheld."
     else:
         details = _safe_api_error_details(exc)
-        if details["status"] in {"401", "403"}:
+        if details["code"] == "23514":
+            description = "Database rejected the operation because a check constraint failed (SQLSTATE 23514)."
+        elif details["code"] == "42501":
+            description = "Database rejected the operation because of a permission check (SQLSTATE 42501)."
+        elif details["code"].startswith("PGRST"):
+            description = f"PostgREST rejected the RPC request ({details['code']}); details are withheld."
+        elif re.fullmatch(r"[0-9A-Z]{5}", details["code"]):
+            description = f"Database RPC failed with SQLSTATE {details['code']}; details are withheld."
+        elif details["status"] in {"401", "403"}:
             description = "The model provider rejected authentication or permissions."
         elif details["status"] == "429" or details["code"] in {
             "rate_limit_exceeded", "insufficient_quota",
@@ -416,6 +432,7 @@ def run_turn(
             "tool_context_authorized": None,
             "execution_stage": "run_turn input validation",
             "exception_type": None,
+            "error_code": None,
             "safe_error_description": "No failure reported.",
         })
     if not thread_id or not thread_id.strip():
@@ -465,6 +482,7 @@ def run_turn(
         if diagnostics is not None:
             diagnostics.update({
                 "exception_type": safe_type,
+                "error_code": details["code"] if details["code"] != "unknown" else None,
                 "safe_error_description": safe_description,
             })
         requested, received, phase = _execution_progress(updates)

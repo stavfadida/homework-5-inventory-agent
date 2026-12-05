@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar, Token
 from contextlib import contextmanager
+import re
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
@@ -60,9 +61,24 @@ def _record_tool_failure(exc: Exception, *, transport: bool = False) -> None:
         description = "The inventory service rejected a tool request; details are withheld."
     else:
         description = "Tool execution failed; details are withheld."
+    raw_code = getattr(exc, "code", None)
+    safe_code = (
+        raw_code if isinstance(raw_code, str)
+        and re.fullmatch(r"[0-9A-Z]{5}|PGRST[0-9]{3}", raw_code)
+        else None
+    )
+    if safe_code == "23514":
+        description = "Database check constraint rejected the operation (SQLSTATE 23514)."
+    elif safe_code == "42501":
+        description = "Database permission check rejected the operation (SQLSTATE 42501)."
+    elif safe_code and safe_code.startswith("PGRST"):
+        description = f"PostgREST rejected the RPC request ({safe_code}); details are withheld."
+    elif safe_code:
+        description = f"Database RPC failed with SQLSTATE {safe_code}; details are withheld."
     diagnostics.update({
         "execution_stage": "tool execution",
         "exception_type": safe_type,
+        "error_code": safe_code,
         "safe_error_description": description,
     })
 

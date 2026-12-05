@@ -395,6 +395,7 @@ def test_gradio_turn_exception_is_shown_without_raw_error_or_secret(monkeypatch,
         "tool_context_authorized": None,
         "execution_stage": "Gradio callback or run_turn setup",
         "exception_type": "RuntimeError",
+        "error_code": None,
         "safe_error_description": "An unexpected error occurred; details are withheld.",
     }
     output = capsys.readouterr().out
@@ -419,3 +420,32 @@ def test_gradio_633_builds_the_ui_with_real_components():
     components = demo.get_config_file()["components"]
     component_types = {component["type"] for component in components}
     assert {"browserstate", "chatbot", "dropdown", "textbox", "button", "json"} <= component_types
+
+
+def test_postgrest_tool_error_exposes_only_safe_sqlstate_diagnostic():
+    from postgrest.exceptions import APIError
+
+    from inventory_agent.tools import _record_tool_failure, cancellation_context
+
+    diagnostics = {
+        "authorization_detected": True,
+        "cancellation_tool_reached": True,
+        "tool_context_authorized": True,
+    }
+    error = APIError({
+        "code": "23514",
+        "message": 'new row violates check constraint "purchase_orders_check1"',
+        "details": "Failing row contains synthetic-order-secret",
+        "hint": "synthetic-private-hint",
+    })
+    with cancellation_context(True, diagnostics):
+        _record_tool_failure(error)
+
+    assert diagnostics["execution_stage"] == "tool execution"
+    assert diagnostics["exception_type"] == "APIError"
+    assert diagnostics["error_code"] == "23514"
+    assert diagnostics["safe_error_description"] == (
+        "Database check constraint rejected the operation (SQLSTATE 23514)."
+    )
+    assert "synthetic-order-secret" not in str(diagnostics)
+    assert "synthetic-private-hint" not in str(diagnostics)

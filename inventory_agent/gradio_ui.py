@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from .service import SCENARIOS, _as_rows
-from .stage3 import _safe_diagnostic_error, run_turn, turn_config
+from .stage3 import _safe_api_error_details, _safe_diagnostic_error, run_turn, turn_config
 
 
 _TURN_FAILURE_NOTICE = (
@@ -24,15 +24,20 @@ def _new_turn_diagnostics() -> dict[str, Any]:
         "tool_context_authorized": None,
         "execution_stage": "not started",
         "exception_type": None,
+        "error_code": None,
         "safe_error_description": "No failure reported.",
     }
 
 
 def _record_ui_failure(diagnostics: dict[str, Any], stage: str, exc: Exception) -> None:
     safe_type, safe_description = _safe_diagnostic_error(exc)
+    safe_code = _safe_api_error_details(exc)["code"]
+    if safe_code == "unknown":
+        safe_code = None
     diagnostics.update({
         "execution_stage": stage,
         "exception_type": safe_type,
+        "error_code": safe_code,
         "safe_error_description": safe_description,
     })
 

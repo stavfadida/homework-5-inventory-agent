@@ -973,7 +973,37 @@ def test_run_turn_reports_sanitized_api_diagnostics_and_tool_progress(capsys):
     assert diagnostics["tool_context_authorized"] is None
     assert diagnostics["execution_stage"] == "tool result processing"
     assert diagnostics["exception_type"] == "FakeAPIError"
+    assert diagnostics["error_code"] == "invalid_request_error"
     assert diagnostics["safe_error_description"] == "The model provider rejected the request; details are withheld."
+
+
+def test_run_turn_reports_postgrest_sqlstate_without_raw_database_details(capsys):
+    from postgrest.exceptions import APIError
+
+    _, app = _load_inline_application()
+    error = APIError({
+        "code": "23514",
+        "message": 'new row violates check constraint "purchase_orders_check1"',
+        "details": "Failing row contains synthetic-row-secret",
+        "hint": "synthetic-db-hint",
+    })
+
+    class FailingGraph:
+        def stream(self, *_args, **_kwargs):
+            raise error
+            yield  # pragma: no cover - make this a generator
+
+    diagnostics = {}
+    app["run_turn"](FailingGraph(), "Cancel the order.", "postgrest-error-test", diagnostics=diagnostics)
+    output = capsys.readouterr().out
+    assert "code=23514" in output
+    assert "message_sanitized=unavailable" in output
+    assert "synthetic-row-secret" not in output
+    assert "synthetic-db-hint" not in output
+    assert diagnostics["error_code"] == "23514"
+    assert diagnostics["safe_error_description"] == (
+        "Database rejected the operation because a check constraint failed (SQLSTATE 23514)."
+    )
 
 
 def test_run_turn_does_not_print_unrecognized_structured_error_values(capsys):
